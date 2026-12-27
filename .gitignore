@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Packaging output
+dist/
+out/
+release/
+*.AppImage
+*.deb
+*.rpm
+*.dmg
+*.exe
+
+# Test / coverage output
+coverage/
+.nyc_output/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

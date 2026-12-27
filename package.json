@@ -1,0 +1,26 @@
+{
+  "name": "abhi",
+  "productName": "Abhi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Abhi — a minimal desktop harness for local Ollama models and the files you choose.",
+  "license": "MIT",
+  "author": "Abhijit Karmakar",
+  "type": "module",
+  "main": "electron/main.js",
+  "bin": {
+    "abhi": "./bin/abhi"
+  },
+  "scripts": {
+    "start": "electron .",
+    "start:web": "node server.js",
+    "desktop:install": "bash bin/install-desktop",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

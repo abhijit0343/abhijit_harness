@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Abhi desktop launcher — starts the Electron app with no terminal window.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+ELECTRON="$DIR/node_modules/electron/dist/electron"
+
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/abhi"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/desktop.log"
+
+fail() {
+  echo "[abhi] $1" >&2
+  if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    exit 1
+  fi
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title="Abhi" --text="$1" --no-markup >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "Abhi" "$1" >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+if [ ! -x "$ELECTRON" ]; then
+  if [ -d "$DIR/node_modules/electron" ] && [ -f "$DIR/node_modules/electron/install.js" ] && command -v node >/dev/null 2>&1; then
+    (cd "$DIR" && node node_modules/electron/install.js) >>"$LOG_FILE" 2>&1 || fail "The desktop runtime is not installed. Run 'npm install' in $DIR and try again."
+  else
+    fail "The desktop runtime is not installed. Run 'npm install' in $DIR and try again."
+  fi
+fi
+
+if [ ! -x "$ELECTRON" ]; then
+  fail "The desktop runtime is missing. Run 'npm install' in $DIR and try again."
+fi
+
+# Detach from any launching terminal; Electron keeps its own single-instance lock.
+nohup "$ELECTRON" "$DIR" "$@" >>"$LOG_FILE" 2>&1 &
+disown 2>/dev/null || true

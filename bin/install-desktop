@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Install Abhi's app launcher (menu entry, desktop icon, CLI symlink).
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS="$DATA/applications"
+ICONS="$DATA/icons/hicolor/512x512/apps"
+BIN="$HOME/.local/bin"
+
+if [ ! -f "$DIR/assets/icon.png" ]; then
+  echo "Missing $DIR/assets/icon.png — cannot install." >&2
+  exit 1
+fi
+
+mkdir -p "$APPS" "$ICONS" "$BIN"
+install -m 644 "$DIR/assets/icon.png" "$ICONS/abhi.png"
+
+write_entry() {
+  cat > "$1" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Abhi
+GenericName=Local AI Harness
+Comment=Work on local folders with your local Ollama models
+Exec=$DIR/bin/abhi
+Icon=$DIR/assets/icon.png
+Terminal=false
+Categories=Development;
+StartupNotify=true
+StartupWMClass=Abhi
+EOF
+  chmod +x "$1"
+}
+
+write_entry "$APPS/abhi.desktop"
+ln -sfn "$DIR/bin/abhi" "$BIN/abhi"
+
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+if [ -z "$DESKTOP_DIR" ] || [ "$DESKTOP_DIR" = "$HOME" ]; then
+  DESKTOP_DIR="$HOME/Desktop"
+fi
+if [ -d "$DESKTOP_DIR" ]; then
+  write_entry "$DESKTOP_DIR/Abhi.desktop"
+  if command -v gio >/dev/null 2>&1; then
+    gio set "$DESKTOP_DIR/Abhi.desktop" metadata::trusted true >/dev/null 2>&1 || true
+  fi
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$APPS" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t "$DATA/icons/hicolor" >/dev/null 2>&1 || true
+fi
+
+echo "Installed Abhi launcher:"
+echo "  Menu:    $APPS/abhi.desktop"
+[ -f "$DESKTOP_DIR/Abhi.desktop" ] && echo "  Desktop: $DESKTOP_DIR/Abhi.desktop"
+echo "  Command: $BIN/abhi"

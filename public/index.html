@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Abhi</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/icon.svg" alt="" width="26" height="26">
+        <span>Abhi</span>
+      </div>
+
+      <button id="workspaceBtn" class="workspace-btn" type="button" title="Change folder">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h5l2 2.5h8A1.5 1.5 0 0 1 21 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5Z"/></svg>
+        <span id="workspaceLabel" class="workspace-label">Loading…</span>
+        <svg class="workspace-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+
+      <div class="topbar-right">
+        <div id="connStatus" class="conn" title="Ollama connection">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="connText">Connecting…</span>
+        </div>
+        <button id="newChatBtn" class="ghost-btn topbar-btn" type="button" title="Start a new chat">New chat</button>
+      </div>
+
+      <div id="windowControls" class="window-controls" hidden>
+        <button id="winMinBtn" class="window-btn" type="button" title="Minimize" aria-label="Minimize window">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 6h8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+        <button id="winMaxBtn" class="window-btn" type="button" title="Maximize" aria-label="Maximize window">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button id="winCloseBtn" class="window-btn close" type="button" title="Close" aria-label="Close window">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="m2.5 2.5 7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-layout">
+      <aside class="sidebar left" aria-label="Model settings">
+        <section class="models-section">
+          <div class="section-head">
+            <span class="section-title">Models</span>
+            <button id="refreshModelsBtn" class="icon-btn" type="button" title="Refresh models" aria-label="Refresh models">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></svg>
+            </button>
+          </div>
+          <div id="modelList" class="model-list" role="listbox" aria-label="Ollama models"></div>
+        </section>
+
+        <section class="effort-section">
+          <div class="section-head">
+            <span class="section-title">Effort</span>
+          </div>
+          <div id="effortControl" class="segmented" role="group" aria-label="Effort">
+            <button type="button" data-effort="low">Low</button>
+            <button type="button" data-effort="medium">Medium</button>
+            <button type="button" data-effort="high">High</button>
+          </div>
+          <p id="effortHint" class="effort-hint"></p>
+        </section>
+      </aside>
+
+      <aside class="sidebar files" id="filesPanel" aria-label="Files">
+        <div class="section-head files-head">
+          <span class="section-title">Files</span>
+          <span id="fileSelectionCount" class="count-label">0 selected</span>
+        </div>
+        <div class="file-controls">
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+            <input id="fileSearch" type="search" placeholder="Search files" autocomplete="off" spellcheck="false" aria-label="Search files">
+          </div>
+          <button id="clearFilesBtn" class="text-btn" type="button" disabled>Clear</button>
+        </div>
+        <div id="fileTree" class="file-tree" role="tree" aria-label="Workspace files"></div>
+      </aside>
+
+      <main class="chat">
+        <div id="chatScroll" class="chat-scroll">
+          <div id="welcome" class="welcome">
+            <img src="/icon.svg" alt="" width="46" height="46">
+            <h1>What should we work on?</h1>
+            <p>Pick a model and effort, tick the files you want to work on, then ask Abhi to explain, review, or edit them.</p>
+            <div class="welcome-points" aria-hidden="true">
+              <span><b>1</b> Model &amp; effort</span>
+              <span><b>2</b> Select files</span>
+              <span><b>3</b> Run</span>
+            </div>
+          </div>
+          <div id="messages" class="messages" aria-live="polite"></div>
+        </div>
+
+        <div class="composer-zone">
+          <div id="selectedChips" class="chips" aria-label="Selected files"></div>
+          <div class="composer">
+            <textarea id="prompt" rows="1" placeholder="Ask about the selected files, or tell Abhi what to change…" spellcheck="true" aria-label="Message"></textarea>
+            <button id="sendBtn" class="send-btn" type="button" disabled title="Run (Enter)">
+              <span id="sendLabel">Run</span>
+              <span id="sendIcon" class="send-icon" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div class="composer-meta">
+            <span id="statusLine" class="status-line"></span>
+            <span class="key-hint"><kbd>Enter</kbd> run · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="workspaceModal" class="modal" hidden>
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="wsModalTitle">
+      <div class="modal-head">
+        <h2 id="wsModalTitle">Folder</h2>
+        <button class="icon-btn" type="button" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="wsPathInput">Folder path</label>
+        <div class="ws-path-row">
+          <input id="wsPathInput" type="text" spellcheck="false" autocomplete="off" placeholder="/home/you/project">
+          <button id="wsBrowseBtn" class="secondary-btn" type="button">Browse…</button>
+        </div>
+        <div id="wsError" class="form-error" hidden></div>
+        <div id="wsRecentWrap" class="recent-wrap">
+          <div class="field-label">Recent</div>
+          <div id="wsRecent" class="recent-list"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" type="button" data-close-modal>Cancel</button>
+        <button id="wsOpenBtn" class="primary-btn" type="button">Open folder</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
