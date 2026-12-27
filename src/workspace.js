@@ -142,6 +142,69 @@ export function flattenFiles(tree) {
 }
 
 /**
+ * Validate a workspace-relative path that may not exist yet.
+ * Rejects traversal and symlinks (of existing ancestors or the target) that escape the workspace.
+ */
+export async function resolveWorkspaceTarget(root, rel) {
+  if (typeof rel !== 'string' || !rel.trim()) throw codedError('Missing file path.');
+  let clean = rel.trim().replace(/\\/g, '/');
+  if (path.isAbsolute(clean) || /^[A-Za-z]:\//.test(clean)) {
+    clean = toPosix(path.relative(root, path.resolve(clean)));
+  }
+  clean = path.posix.normalize(clean).replace(/^\.\//, '');
+  if (!clean || clean === '.' || clean === '..' || clean.startsWith('../') || path.posix.isAbsolute(clean)) {
+    throw codedError('Path must be inside the workspace.');
+  }
+
+  let realRoot = root;
+  try {
+    realRoot = await fs.realpath(root);
+  } catch {
+    // keep root if it cannot be resolved
+  }
+  const absolute = path.resolve(realRoot, clean);
+  if (!isInside(realRoot, absolute)) throw codedError('Path must be inside the workspace.');
+
+  let probe = absolute;
+  for (;;) {
+    try {
+      const realProbe = await fs.realpath(probe);
+      if (realProbe !== realRoot && !isInside(realRoot, realProbe)) {
+        throw codedError('Path must be inside the workspace.');
+      }
+      break;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      const parent = path.dirname(probe);
+      if (parent === probe) throw codedError('Path must be inside the workspace.');
+      probe = parent;
+    }
+  }
+
+  const relOut = toPosix(path.relative(realRoot, absolute));
+  if (!relOut || relOut.startsWith('../')) throw codedError('Path must be inside the workspace.');
+  return { rel: relOut, abs: absolute };
+}
+
+/** Validate a workspace path for a tool that creates or overwrites a file, optionally limited to extensions. */
+export async function resolveWorkspaceOutput(root, rel, { extensions = [] } = {}) {
+  const target = await resolveWorkspaceTarget(root, rel);
+  if (extensions.length) {
+    const lower = target.rel.toLowerCase();
+    if (!extensions.some((ext) => lower.endsWith(ext.toLowerCase()))) {
+      throw codedError(`Path must end in ${extensions.join(' or ')}.`);
+    }
+  }
+  try {
+    const stat = await fs.stat(target.abs);
+    if (stat.isDirectory()) throw codedError(`Not a file: ${target.rel}`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return target;
+}
+
+/**
  * Validate a workspace-relative file path and return its real absolute path.
  * Rejects traversal and symlinks that escape the workspace.
  */
@@ -264,7 +327,7 @@ export async function readSelectedFiles(root, relPaths) {
 export async function atomicWriteFile(abs, data) {
   const dir = path.dirname(abs);
   const base = path.basename(abs);
-  const tmp = path.join(dir, `.${base}.abhi-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+  const tmp = path.join(dir, `.${base}.yantra-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
   let mode;
   try {
     mode = (await fs.stat(abs)).mode & 0o777;
@@ -340,7 +403,7 @@ export async function backupBeforeWrite({ appHome, runId, workspace, rel }) {
     };
   }
   if (!(rel in manifest.files)) {
-    const file = await resolveWorkspaceFile(workspace, rel);
+    const file = await resolveWorkspaceTarget(workspace, rel);
     let originalB64 = null;
     let existed = false;
     try {
@@ -350,7 +413,7 @@ export async function backupBeforeWrite({ appHome, runId, workspace, rel }) {
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
-    manifest.files[rel] = { originalB64, existed };
+    manifest.files[file.rel] = { originalB64, existed };
     await writeRunManifest(appHome, runId, manifest);
   }
   return manifest;
@@ -409,6 +472,15 @@ export async function restoreRun({ appHome, runId }) {
   if (entries.length === 0) throw codedError('This run has no changes to undo.');
 
   for (const [rel, backup] of entries) {
+    if (backup.existed === false) {
+      const target = await resolveWorkspaceTarget(manifest.workspace, rel);
+      try {
+        await fs.unlink(target.abs);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      continue;
+    }
     const file = await resolveWorkspaceFile(manifest.workspace, rel);
     const original = Buffer.from(backup.originalB64 || '', 'base64');
     await atomicWriteFile(file.abs, original);
@@ -425,7 +497,7 @@ export function pickFolder(startPath, env = process.env) {
       reject(codedError('No graphical display is available for the folder picker.', 'PICKER_UNAVAILABLE', 501));
       return;
     }
-    const args = ['--file-selection', '--directory', '--title=Choose a folder for Abhi'];
+    const args = ['--file-selection', '--directory', '--title=Choose a folder for Yantra'];
     if (startPath) args.push(`--filename=${startPath.replace(/\/+$/, '')}/`);
 
     let child;

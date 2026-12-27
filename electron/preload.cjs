@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('abhiDesktop', {
+contextBridge.exposeInMainWorld('yantraDesktop', {
   isDesktop: true,
   pickFolder: (startPath) =>
     ipcRenderer.invoke('dialog:pick-folder', typeof startPath === 'string' ? startPath : ''),

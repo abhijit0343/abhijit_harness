@@ -7,14 +7,19 @@ import { APP_NAME, APP_VERSION, createConfigStore, defaultWorkspaceCandidates, r
 import { OLLAMA_PROBE_URLS, OllamaError, discoverOllamaUrl, listModels, normalizeOllamaUrl } from './ollama.js';
 import {
   applyProposals,
+  atomicWriteFile,
+  backupBeforeWrite,
   buildWorkspaceTree,
   getWorkspaceInfo,
   isDirectory,
   pickFolder,
   resolveWorkspaceInput,
+  resolveWorkspaceOutput,
   restoreRun,
 } from './workspace.js';
+import { deleteDraft, markDraftSaved, pruneDrafts, readDraft } from './pdfs.js';
 import { MAX_PROMPT_CHARS, parseEffort, runAgent } from './agent.js';
+import { MAX_VOICE_UPLOAD_BYTES, VoiceError, createVoiceService } from './voice.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -55,6 +60,14 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+function decodeRouteParam(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return '';
+  }
+}
+
 function readJsonBody(req, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -92,6 +105,34 @@ function readJsonBody(req, limit = 64 * 1024) {
   });
 }
 
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(new HttpError(413, 'That recording is too long. Keep voice prompts under 3 minutes.'));
+        return;
+      }
+      if (!chunks.length) {
+        reject(new HttpError(400, 'No audio was received. Try recording again.'));
+        return;
+      }
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
 function friendlyAgentError(error) {
   if (!error) return 'Something went wrong.';
   if (error.name === 'AbortError') return null;
@@ -101,14 +142,15 @@ function friendlyAgentError(error) {
   return message || 'Something went wrong.';
 }
 
-export async function createAbhiServer(options = {}) {
+export async function createYantraServer(options = {}) {
   const env = options.env || process.env;
   const appHome = options.appHome ? path.resolve(options.appHome) : resolveAppHome(env);
   const config = createConfigStore(appHome);
-  const ollamaExplicit = Boolean(options.ollamaUrl || env.ABHI_OLLAMA_URL || env.OLLAMA_HOST);
+  const ollamaExplicit = Boolean(options.ollamaUrl || (env.YANTRA_OLLAMA_URL || env.ABHI_OLLAMA_URL) || env.OLLAMA_HOST);
   let ollamaUrl = options.ollamaUrl ? normalizeOllamaUrl(options.ollamaUrl) : await discoverOllamaUrl(env);
   let modelsCache = null;
   let workspace = null;
+  const voice = options.voice || createVoiceService({ appHome, env });
 
   async function resolveInitialWorkspace() {
     if (config.workspace) {
@@ -131,6 +173,7 @@ export async function createAbhiServer(options = {}) {
   }
   workspace = await resolveInitialWorkspace();
   if (workspace) config.setWorkspace(workspace);
+  pruneDrafts(appHome).catch(() => {});
 
   async function loadModels({ refresh = false } = {}) {
     if (!refresh && modelsCache && modelsCache.ollamaUrl === ollamaUrl && Date.now() - modelsCache.at < 3000) {
@@ -293,6 +336,7 @@ export async function createAbhiServer(options = {}) {
           workspace: runWorkspace,
           files,
           prompt,
+          pdfId: typeof body.pdfId === 'string' ? body.pdfId : undefined,
           history,
           onEvent: send,
           signal: controller.signal,
@@ -306,6 +350,7 @@ export async function createAbhiServer(options = {}) {
             runId,
             changed: result.changed,
             proposals: result.proposals.map((item) => ({ path: item.path, lines: item.lines, chars: item.content.length })),
+            pdfs: result.pdfs,
             usage: result.usage,
             steps: result.steps,
             durationMs: Date.now() - started,
@@ -406,9 +451,96 @@ export async function createAbhiServer(options = {}) {
       return;
     }
 
+    // Local voice dictation: status, model warmup, and WAV transcription.
+    if (pathname === '/api/voice/status' && method === 'GET') {
+      sendJson(res, 200, await voice.status());
+      return;
+    }
+
+    if (pathname === '/api/voice/warmup' && method === 'POST') {
+      await readJsonBody(req);
+      sendJson(res, 200, await voice.warmup());
+      return;
+    }
+
+    if (pathname === '/api/voice/transcribe' && method === 'POST') {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.startsWith('audio/') && !contentType.startsWith('application/octet-stream')) {
+        throw new HttpError(415, 'Send the recording as audio/wav.');
+      }
+      const audio = await readRawBody(req, MAX_VOICE_UPLOAD_BYTES);
+      try {
+        sendJson(res, 200, await voice.transcribe(audio));
+      } catch (error) {
+        if (error instanceof VoiceError) {
+          throw new HttpError(error.status || 400, error.message, { code: error.code });
+        }
+        throw error;
+      }
+      return;
+    }
+
     if (pathname === '/api/chat' && method === 'POST') {
       const body = await readJsonBody(req, 3 * 1024 * 1024);
       await handleChat(req, res, body);
+      return;
+    }
+
+    // PDF preview drafts: view inline, download into the workspace, or discard.
+    const pdfViewMatch = pathname.match(/^\/api\/pdf\/([^/]+)$/);
+    if (method === 'GET' && pdfViewMatch) {
+      const draft = await readDraft(appHome, decodeRouteParam(pdfViewMatch[1]));
+      if (!draft) throw new HttpError(404, 'That PDF preview is no longer available.');
+      const safeName = String(draft.meta.name || 'document.pdf').replace(/[^\x20-\x7e]|["\\]/g, '_');
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Length': draft.buffer.length,
+        'Content-Disposition': `inline; filename="${safeName}"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(draft.buffer);
+      return;
+    }
+
+    const pdfActionMatch = pathname.match(/^\/api\/pdf\/([^/]+)\/(save|discard)$/);
+    if (method === 'POST' && pdfActionMatch) {
+      await readJsonBody(req);
+      const id = decodeRouteParam(pdfActionMatch[1]);
+      const action = pdfActionMatch[2];
+      const draft = await readDraft(appHome, id);
+      if (!draft) throw new HttpError(404, 'That PDF preview is no longer available.');
+      const { meta, buffer } = draft;
+
+      if (action === 'discard') {
+        await deleteDraft(appHome, id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      let target;
+      try {
+        target = await resolveWorkspaceOutput(meta.workspace, meta.path, { extensions: ['.pdf'] });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(error.status || 400, error.message || 'Could not save the PDF into the folder.');
+      }
+      try {
+        await backupBeforeWrite({ appHome, runId: meta.runId, workspace: meta.workspace, rel: target.rel });
+        await fs.mkdir(path.dirname(target.abs), { recursive: true });
+        await atomicWriteFile(target.abs, buffer);
+        await markDraftSaved(appHome, id, target.rel);
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(error.status || 400, error.message || 'Could not save the PDF into the folder.');
+      }
+      sendJson(res, 200, {
+        ok: true,
+        path: target.rel,
+        workspace: meta.workspace,
+        runId: meta.runId,
+        size: buffer.length,
+      });
       return;
     }
 
@@ -450,7 +582,7 @@ export async function createAbhiServer(options = {}) {
     handle(req, res).catch((error) => {
       const status = error instanceof HttpError ? error.status : 500;
       const message = error instanceof Error ? error.message : 'Something went wrong.';
-      if (!(error instanceof HttpError)) console.error('[abhi] request failed:', error);
+      if (!(error instanceof HttpError)) console.error('[yantra] request failed:', error);
       if (res.headersSent) {
         if (!res.writableEnded) res.end();
         return;

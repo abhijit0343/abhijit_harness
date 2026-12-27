@@ -3,16 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createAbhiServer } from '../src/app.js';
+import { createYantraServer } from '../src/app.js';
+import { findBrowser } from '../src/pdf.js';
+import { VoiceError } from '../src/voice.js';
+import { createDraft, deleteDraft } from '../src/pdfs.js';
 import { fakeModel, replyChunks, sendJson, sendNdjson, startFakeOllama } from './helpers/fake-ollama.js';
+
+const pdfBrowser = await findBrowser().catch(() => null);
 
 const MODELS = [
   fakeModel({ name: 'fake-tools:latest', capabilities: ['completion', 'tools'] }),
   fakeModel({ name: 'fake-chat:latest', capabilities: ['completion', 'thinking'], parameterSize: '7B' }),
 ];
 
-async function startApp({ chat, models = MODELS } = {}) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'abhi-app-'));
+async function startApp({ chat, models = MODELS, voice } = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yantra-app-'));
   const ws = path.join(root, 'workspace');
   const appHome = path.join(root, 'home');
   await fs.mkdir(path.join(ws, 'sub'), { recursive: true });
@@ -24,7 +29,7 @@ async function startApp({ chat, models = MODELS } = {}) {
   await fs.writeFile(path.join(appHome, 'config.json'), JSON.stringify({ workspace: realWs, recent: [realWs] }));
 
   const ollama = await startFakeOllama({ models, chat });
-  const app = await createAbhiServer({ env: {}, appHome, ollamaUrl: ollama.url });
+  const app = await createYantraServer({ env: {}, appHome, ollamaUrl: ollama.url, ...(voice ? { voice } : {}) });
   await new Promise((resolve, reject) => {
     app.server.once('error', reject);
     app.server.listen(0, '127.0.0.1', resolve);
@@ -81,7 +86,7 @@ test('HTTP API: static files, status, models and the initial workspace', async (
     const home = await request(ctx.base, '/');
     assert.equal(home.status, 200);
     assert.match(home.headers.get('content-type'), /text\/html/);
-    assert.match(home.text, /<title>Abhi<\/title>/);
+    assert.match(home.text, /<title>Yantra<\/title>/);
     assert.match(home.text, /id="modelList"/);
 
     const js = await request(ctx.base, '/app.js');
@@ -107,7 +112,7 @@ test('HTTP API: static files, status, models and the initial workspace', async (
     assert.equal(status.status, 200);
     assert.deepEqual(status.data, {
       ok: true,
-      name: 'Abhi',
+      name: 'Yantra',
       version: '1.0.0',
       ollamaUrl: ctx.fake.url,
       workspace: { path: ctx.ws, name: 'workspace' },
@@ -426,6 +431,216 @@ test('HTTP API: chat validation and Ollama errors are reported cleanly', async (
     assert.equal(events[1].runId, events[0].runId);
     assert.equal(events[1].message, 'Add usage credits to your Ollama account to use this cloud model.');
     assert.deepEqual(events[1].changed, []);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test(
+  'HTTP API: PDF previews stay drafts until downloaded, then can be undone; discarding deletes them',
+  { skip: !pdfBrowser && 'Chrome/Chromium is not available' },
+  async () => {
+    const ctx = await startApp({
+      chat: (body, res) => {
+        sendNdjson(res, replyChunks('# Notes\n\nBody text for the PDF.\n'));
+      },
+    });
+    try {
+      const chat = await request(ctx.base, '/api/chat', {
+        method: 'POST',
+        body: {
+          model: 'fake-chat:latest',
+          effort: 'low',
+          files: [],
+          prompt: 'Make a PDF called notes.pdf',
+          history: [],
+        },
+      });
+      assert.equal(chat.status, 200);
+      const events = parseNdjson(chat.text);
+      const pdfEvent = events.find((event) => event.type === 'pdf');
+      assert.ok(pdfEvent, 'expected a pdf event');
+      assert.equal(pdfEvent.pdf.path, 'notes.pdf');
+      assert.equal(pdfEvent.pdf.name, 'notes.pdf');
+      const done = events.find((event) => event.type === 'done');
+      assert.equal(done.pdfs.length, 1);
+      assert.equal(done.pdfs[0].id, pdfEvent.pdf.id);
+      assert.deepEqual(done.changed, []);
+
+      // Nothing was written to the workspace by generating the PDF.
+      const pdfPath = path.join(ctx.ws, 'notes.pdf');
+      await assert.rejects(fs.access(pdfPath));
+
+      // Preview endpoint serves the draft inline for the in-app viewer.
+      const preview = await fetch(`${ctx.base}/api/pdf/${pdfEvent.pdf.id}`);
+      assert.equal(preview.status, 200);
+      assert.equal(preview.headers.get('content-type'), 'application/pdf');
+      assert.match(preview.headers.get('content-disposition'), /^inline; filename="notes\.pdf"$/);
+      const previewBytes = Buffer.from(await preview.arrayBuffer());
+      assert.equal(previewBytes.subarray(0, 5).toString('latin1'), '%PDF-');
+
+      // Download writes the PDF into the folder at the suggested path.
+      const saved = await request(ctx.base, `/api/pdf/${pdfEvent.pdf.id}/save`, { method: 'POST', body: {} });
+      assert.equal(saved.status, 200);
+      assert.equal(saved.data.ok, true);
+      assert.equal(saved.data.path, 'notes.pdf');
+      assert.equal(saved.data.workspace, ctx.ws);
+      assert.equal(saved.data.runId, done.runId);
+      const savedBytes = await fs.readFile(pdfPath);
+      assert.equal(savedBytes.subarray(0, 5).toString('latin1'), '%PDF-');
+      assert.equal(savedBytes.length, saved.data.size);
+
+      // The download is recorded in the run manifest so Undo removes the new PDF.
+      const undo = await request(ctx.base, '/api/undo', { method: 'POST', body: { runId: done.runId } });
+      assert.equal(undo.status, 200);
+      assert.deepEqual(undo.data, { ok: true, files: ['notes.pdf'] });
+      await assert.rejects(fs.access(pdfPath));
+
+      // Discard removes the draft; the preview endpoint and further actions return 404.
+      const discarded = await request(ctx.base, `/api/pdf/${pdfEvent.pdf.id}/discard`, {
+        method: 'POST',
+        body: {},
+      });
+      assert.equal(discarded.status, 200);
+      assert.deepEqual(discarded.data, { ok: true });
+      assert.equal((await fetch(`${ctx.base}/api/pdf/${pdfEvent.pdf.id}`)).status, 404);
+      const again = await request(ctx.base, `/api/pdf/${pdfEvent.pdf.id}/discard`, { method: 'POST', body: {} });
+      assert.equal(again.status, 404);
+      assert.match(again.data.error, /no longer available/);
+      const bogus = await fetch(`${ctx.base}/api/pdf/not-a-draft`);
+      assert.equal(bogus.status, 404);
+      await assert.rejects(fs.access(pdfPath));
+    } finally {
+      await ctx.cleanup();
+    }
+  },
+);
+
+test('PDF review reads an unsaved draft in independent read-only calls without exporting feedback', async () => {
+  const ctx = await startApp({ chat: (_body, res) => sendNdjson(res, replyChunks('OK: immutable strings.')) });
+  try {
+    const draft = await createDraft({
+      appHome: ctx.appHome, workspace: ctx.ws, rel: 'java-strings-guide.pdf',
+      markdown: '# Java\nStrings are immutable.', buffer: Buffer.from('draft'),
+    });
+    const review = async (prompt, pdfId) => parseNdjson((await request(ctx.base, '/api/chat', {
+      method: 'POST', body: { model: 'fake-tools:latest', prompt, pdfId },
+    })).text);
+    const events = await review('Okay, now use 5 agents to review the PDF and make the 5 agents give a reply that whether the PDF is okay or not.', draft.id);
+    assert.equal(ctx.fake.requests.length, 5);
+    assert.equal(new Set(ctx.fake.requests.map((r) => r.messages[0].content)).size, 5);
+    for (const req of ctx.fake.requests) {
+      assert.equal(req.tools, undefined);
+      assert.match(req.messages.at(-1).content, /Strings are immutable/);
+      assert.equal(req.messages.length, 2);
+    }
+    assert.equal(events.filter((event) => event.type === 'pdf').length, 0);
+    assert.deepEqual(events.at(-1).changed, []);
+    assert.equal((await review('Review java-strings-guide.pdf')).at(-1).type, 'done');
+    await deleteDraft(ctx.appHome, draft.id);
+    assert.equal((await review('Review the PDF', draft.id)).at(-1).type, 'error');
+    assert.equal(ctx.fake.requests.length, 6);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('agent requests share selected text but never other agents’ answers or unrelated previews', async () => {
+  const ctx = await startApp({ chat: (_body, res, i) => sendNdjson(res, replyChunks(`Answer ${i}`)) });
+  try {
+    const chat = await request(ctx.base, '/api/chat', {
+      method: 'POST',
+      body: {
+        model: 'fake-tools:latest', files: ['a.txt'], pdfId: 'unrelated',
+        prompt: 'Use three independent agents to review this file.',
+      },
+    });
+    const events = parseNdjson(chat.text);
+    assert.equal(events.at(-1).type, 'done');
+    assert.equal(ctx.fake.requests.length, 3);
+    const output = events.filter((e) => e.type === 'content').map((e) => e.delta).join('');
+    for (const [i, req] of ctx.fake.requests.entries()) {
+      assert.equal(req.tools, undefined);
+      assert.match(req.messages.at(-1).content, /alpha/);
+      assert.doesNotMatch(JSON.stringify(req.messages), /Answer \d|beta/);
+      assert.ok(output.includes(`Answer ${i}`));
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('HTTP API: voice status, warmup and local transcription endpoints', async () => {
+  const fakeVoice = {
+    status: async () => ({
+      engine: 'whisper',
+      model: 'fake-whisper',
+      available: true,
+      ready: true,
+      loading: false,
+      error: null,
+      maxSeconds: 180,
+    }),
+    warmup: async () => ({
+      engine: 'whisper',
+      model: 'fake-whisper',
+      available: true,
+      ready: true,
+      loading: false,
+      error: null,
+      maxSeconds: 180,
+    }),
+    transcribe: async (buffer) => {
+      if (buffer.toString() === 'fail') {
+        throw new VoiceError('The speech model could not load.', { status: 503, code: 'VOICE_MODEL_FAILED' });
+      }
+      return { text: `heard: ${buffer.toString()}`, durationMs: 250 };
+    },
+  };
+  const ctx = await startApp({ voice: fakeVoice });
+
+  try {
+    const status = await request(ctx.base, '/api/voice/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.data.available, true);
+    assert.equal(status.data.model, 'fake-whisper');
+
+    const warmup = await request(ctx.base, '/api/voice/warmup', { method: 'POST', body: {} });
+    assert.equal(warmup.status, 200);
+    assert.equal(warmup.data.ready, true);
+
+    const transcribed = await request(ctx.base, '/api/voice/transcribe', {
+      method: 'POST',
+      rawBody: Buffer.from('RIFF-audio'),
+      headers: { 'Content-Type': 'audio/wav' },
+    });
+    assert.equal(transcribed.status, 200);
+    assert.deepEqual(transcribed.data, { text: 'heard: RIFF-audio', durationMs: 250 });
+
+    const wrongType = await request(ctx.base, '/api/voice/transcribe', {
+      method: 'POST',
+      rawBody: Buffer.from('RIFF-audio'),
+      headers: { 'Content-Type': 'text/plain' },
+    });
+    assert.equal(wrongType.status, 415);
+    assert.match(wrongType.data.error, /audio\/wav/);
+
+    const empty = await request(ctx.base, '/api/voice/transcribe', {
+      method: 'POST',
+      rawBody: Buffer.alloc(0),
+      headers: { 'Content-Type': 'audio/wav' },
+    });
+    assert.equal(empty.status, 400);
+    assert.match(empty.data.error, /No audio was received/);
+
+    const failed = await request(ctx.base, '/api/voice/transcribe', {
+      method: 'POST',
+      rawBody: Buffer.from('fail'),
+      headers: { 'Content-Type': 'audio/wav' },
+    });
+    assert.equal(failed.status, 503);
+    assert.equal(failed.data.error, 'The speech model could not load.');
+    assert.equal(failed.data.code, 'VOICE_MODEL_FAILED');
   } finally {
     await ctx.cleanup();
   }

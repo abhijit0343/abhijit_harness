@@ -72,11 +72,12 @@ async function fetchJson(url, { method = 'GET', body, timeout = 5000 } = {}) {
 
 /**
  * Pick the Ollama endpoint to talk to.
- * Priority: ABHI_OLLAMA_URL -> OLLAMA_HOST -> probe common localhost ports,
+ * Priority: YANTRA_OLLAMA_URL -> OLLAMA_HOST -> probe common localhost ports,
  * preferring the first one that actually has models.
  */
 export async function discoverOllamaUrl(env = process.env) {
-  if (env.ABHI_OLLAMA_URL) return normalizeOllamaUrl(env.ABHI_OLLAMA_URL);
+  const endpoint = env.YANTRA_OLLAMA_URL || env.ABHI_OLLAMA_URL;
+  if (endpoint) return normalizeOllamaUrl(endpoint);
   if (env.OLLAMA_HOST) return normalizeOllamaUrl(env.OLLAMA_HOST);
 
   const probes = await Promise.all(

@@ -1,4 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Abhi">
-  <rect width="64" height="64" rx="15" fill="#d97706"/>
-  <path d="M16.5 48 29.4 15h5.2L47.5 48h-7l-2.7-7.3H26.2L23.5 48Zm11.3-13.2h9.5L32.6 21.6Z" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Yantra">
+  <defs>
+    <linearGradient id="ink" x2=".4" y2="1">
+      <stop stop-color="#38312e"/>
+      <stop offset="1" stop-color="#131113"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".6" y2="1">
+      <stop stop-color="#fff0a8"/>
+      <stop offset="1" stop-color="#ffa21a"/>
+    </linearGradient>
+    <linearGradient id="fire" x2=".3" y2="1">
+      <stop stop-color="#ffc341"/>
+      <stop offset="1" stop-color="#f45a13"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="30" fill="url(#ink)" stroke="#50433a" stroke-width="2"/>
+  <path fill="url(#fire)" d="M18 31h22l35 42v25l-11 12-11-12V80Z"/>
+  <path fill="#b74310" d="m53 80 22-7v17Z"/>
+  <path fill="url(#gold)" d="M110 31H88L53 73v7l22 7v-7Z"/>
+  <path fill="url(#gold)" d="m64 17 12 14-12 15-12-15Z"/>
 </svg>

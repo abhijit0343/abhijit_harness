@@ -17,11 +17,12 @@ import {
   readSelectedFiles,
   resolveWorkspaceFile,
   resolveWorkspaceInput,
+  resolveWorkspaceOutput,
   restoreRun,
   saveProposals,
 } from '../src/workspace.js';
 
-async function tempDir(prefix = 'abhi-ws-') {
+async function tempDir(prefix = 'yantra-ws-') {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   return fs.realpath(dir);
 }
@@ -35,7 +36,7 @@ async function writeFile(root, rel, content) {
 
 test('buildWorkspaceTree walks files, skips ignored dirs and symlinks, and sorts dirs first', async () => {
   const root = await tempDir();
-  const outside = await tempDir('abhi-outside-');
+  const outside = await tempDir('yantra-outside-');
   try {
     await writeFile(root, 'README.md', '# readme\n');
     await writeFile(root, '.gitignore', 'node_modules\n');
@@ -112,7 +113,7 @@ test('resolveWorkspaceInput validates folders and expands ~', async () => {
 
 test('resolveWorkspaceFile keeps reads inside the workspace', async () => {
   const root = await tempDir();
-  const outside = await tempDir('abhi-outside-');
+  const outside = await tempDir('yantra-outside-');
   try {
     await writeFile(root, 'src/app.js', 'console.log("hi");\n');
     await writeFile(root, 'dir/keep.txt', 'keep\n');
@@ -140,7 +141,7 @@ test('resolveWorkspaceFile keeps reads inside the workspace', async () => {
 });
 
 test('matchSelectedPath accepts selected paths, suffixes and workspace-absolute paths', () => {
-  const workspace = '/tmp/abhi-example';
+  const workspace = '/tmp/yantra-example';
   const selected = new Set(['src/app.js', 'x/a.js', 'y/a.js', 'src/utils/a.js']);
 
   assert.equal(matchSelectedPath('src/app.js', selected, workspace), 'src/app.js');
@@ -213,7 +214,7 @@ test('atomicWriteFile replaces content, preserves mode, and leaves no temp files
     await atomicWriteFile(fresh, Buffer.from('fresh\n'));
     assert.equal(await fs.readFile(fresh, 'utf8'), 'fresh\n');
 
-    const leftovers = (await fs.readdir(root)).filter((name) => name.includes('.abhi-'));
+    const leftovers = (await fs.readdir(root)).filter((name) => name.includes('.yantra-'));
     assert.deepEqual(leftovers, []);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -221,8 +222,8 @@ test('atomicWriteFile replaces content, preserves mode, and leaves no temp files
 });
 
 test('backups keep the original file and undo restores every changed file once', async () => {
-  const root = await tempDir('abhi-undo-ws-');
-  const appHome = await tempDir('abhi-undo-home-');
+  const root = await tempDir('yantra-undo-ws-');
+  const appHome = await tempDir('yantra-undo-home-');
   try {
     const a = await writeFile(root, 'a.txt', 'hello\n');
     const b = await writeFile(root, 'b.txt', 'world\n');
@@ -268,8 +269,8 @@ test('backups keep the original file and undo restores every changed file once',
 });
 
 test('proposals are saved, applied once, and can be undone', async () => {
-  const root = await tempDir('abhi-apply-ws-');
-  const appHome = await tempDir('abhi-apply-home-');
+  const root = await tempDir('yantra-apply-ws-');
+  const appHome = await tempDir('yantra-apply-home-');
   try {
     const a = await writeFile(root, 'a.txt', 'hello\n');
     const runId = randomUUID();
@@ -305,6 +306,59 @@ test('proposals are saved, applied once, and can be undone', async () => {
     const toolRun = randomUUID();
     await backupBeforeWrite({ appHome, runId: toolRun, workspace: root, rel: 'a.txt' });
     await assert.rejects(applyProposals({ appHome, runId: toolRun }), /no proposed changes/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(appHome, { recursive: true, force: true });
+  }
+});
+
+test('resolveWorkspaceOutput allows new nested files and rejects escapes or wrong extensions', async () => {
+  const root = await tempDir('yantra-out-ws-');
+  const outside = await tempDir('yantra-out-outside-');
+  try {
+    const ok = await resolveWorkspaceOutput(root, 'docs/report.pdf', { extensions: ['.pdf'] });
+    assert.equal(ok.rel, 'docs/report.pdf');
+    assert.equal(ok.abs, path.join(root, 'docs', 'report.pdf'));
+
+    await assert.rejects(resolveWorkspaceOutput(root, '../escape.pdf'), /inside the workspace/);
+    await assert.rejects(resolveWorkspaceOutput(root, '/tmp/escape.pdf'), /inside the workspace/);
+    await assert.rejects(
+      resolveWorkspaceOutput(root, 'report.txt', { extensions: ['.pdf'] }),
+      /must end in \.pdf/,
+    );
+
+    await fs.mkdir(path.join(root, 'real'));
+    await fs.symlink(outside, path.join(root, 'link'));
+    await assert.rejects(resolveWorkspaceOutput(root, 'link/report.pdf'), /inside the workspace/);
+
+    await writeFile(root, 'plain.txt', 'x');
+    assert.equal((await resolveWorkspaceOutput(root, 'plain.txt')).rel, 'plain.txt');
+    await assert.rejects(
+      resolveWorkspaceOutput(root, 'plain.txt', { extensions: ['.pdf'] }),
+      /must end in \.pdf/,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('new files are backed up as not existing and undo removes them', async () => {
+  const root = await tempDir('yantra-new-ws-');
+  const appHome = await tempDir('yantra-new-home-');
+  try {
+    const runId = randomUUID();
+    const target = path.join(root, 'docs', 'new.pdf');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await backupBeforeWrite({ appHome, runId, workspace: root, rel: 'docs/new.pdf' });
+    await fs.writeFile(target, '%PDF-new');
+
+    const manifest = await readRunManifest(appHome, runId);
+    assert.deepEqual(manifest.files['docs/new.pdf'], { originalB64: null, existed: false });
+
+    const restored = await restoreRun({ appHome, runId });
+    assert.deepEqual(restored.files, ['docs/new.pdf']);
+    await assert.rejects(fs.access(target));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(appHome, { recursive: true, force: true });

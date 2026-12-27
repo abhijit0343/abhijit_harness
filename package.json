@@ -1,15 +1,15 @@
 {
-  "name": "abhi",
-  "productName": "Abhi",
+  "name": "yantra",
+  "productName": "Yantra",
   "version": "1.0.0",
   "private": true,
-  "description": "Abhi — a minimal desktop harness for local Ollama models and the files you choose.",
-  "license": "MIT",
+  "description": "Yantra — a minimal desktop harness for local Ollama models and the files you choose.",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Abhijit Karmakar",
   "type": "module",
   "main": "electron/main.js",
   "bin": {
-    "abhi": "./bin/abhi"
+    "yantra": "./bin/yantra"
   },
   "scripts": {
     "start": "electron .",
@@ -18,9 +18,12 @@
     "test": "node --test tests/"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "devDependencies": {
     "electron": "^45.8.2"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2"
   }
 }

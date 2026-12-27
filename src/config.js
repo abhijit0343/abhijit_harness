@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const APP_NAME = 'Abhi';
+export const APP_NAME = 'Yantra';
 export const APP_VERSION = '1.0.0';
 
 export function expandHome(input) {
@@ -14,7 +14,11 @@ export function expandHome(input) {
 }
 
 export function resolveAppHome(env = process.env) {
-  const configured = env.ABHI_HOME || path.join(os.homedir(), '.local', 'share', 'abhi');
+  const share = path.join(os.homedir(), '.local', 'share');
+  const legacy = path.join(share, 'abhi');
+  const home = path.join(share, 'yantra');
+  const configured = env.YANTRA_HOME || env.ABHI_HOME ||
+    (fs.existsSync(path.join(legacy, 'config.json')) && !fs.existsSync(path.join(home, 'config.json')) ? legacy : home);
   return path.resolve(expandHome(configured));
 }
 

@@ -8,6 +8,7 @@ import {
   EFFORTS,
   allocateAttachments,
   computeNumCtx,
+  detectPdfRequest,
   estimateTokens,
   extractProposals,
   parseEffort,
@@ -15,22 +16,25 @@ import {
   stripProposals,
   trimHistory,
 } from '../src/agent.js';
+import { findBrowser } from '../src/pdf.js';
 import { applyProposals, readRunManifest, restoreRun } from '../src/workspace.js';
 import { fakeModel, replyChunks, sendJson, sendNdjson, startFakeOllama } from './helpers/fake-ollama.js';
 
-async function tempDir(prefix = 'abhi-agent-') {
+const pdfBrowser = await findBrowser().catch(() => null);
+
+async function tempDir(prefix = 'yantra-agent-') {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   return fs.realpath(dir);
 }
 
 async function makeWorkspace(files = {}) {
-  const root = await tempDir('abhi-agent-ws-');
+  const root = await tempDir('yantra-agent-ws-');
   for (const [rel, content] of Object.entries(files)) {
     const abs = path.join(root, rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, content);
   }
-  const appHome = await tempDir('abhi-agent-home-');
+  const appHome = await tempDir('yantra-agent-home-');
   return {
     root,
     appHome,
@@ -152,7 +156,7 @@ test('allocateAttachments splits the budget fairly and reports truncation', () =
 });
 
 test('extractProposals only accepts selected <file> blocks and strips them from chat text', () => {
-  const workspace = '/tmp/abhi-example';
+  const workspace = '/tmp/yantra-example';
   const selected = new Set(['a.txt', 'src/b.js', 'notes/c.md']);
   const text = [
     'Intro paragraph.',
@@ -257,10 +261,19 @@ test('runAgent runs a tool loop, edits only selected files, then undo restores t
     assert.equal(first.stream, true);
     assert.equal(first.think, undefined);
     assert.deepEqual(first.options, { temperature: 0.2, num_ctx: 8192 });
-    assert.deepEqual(first.tools.map((tool) => tool.function.name), ['read_file', 'replace_in_file', 'write_file']);
+    assert.deepEqual(first.tools.map((tool) => tool.function.name), [
+      'read_file',
+      'replace_in_file',
+      'write_file',
+      'create_pdf',
+    ]);
     assert.equal(first.messages[0].role, 'system');
     assert.match(first.messages[0].content, new RegExp(`Working folder: ${ws.root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
     assert.match(first.messages[0].content, /- a\.txt/);
+    assert.match(first.messages[0].content, /PDF requests are mandatory deliverables/);
+    assert.match(first.messages[0].content, /MUST call create_pdf with the complete document/);
+    assert.match(first.messages[0].content, /Premium PDF document standard/);
+    assert.match(first.messages[0].content, /Executive Summary/);
     assert.match(first.messages[0].content, /<file path="a\.txt">\nhello world\n<\/file>/);
     assert.equal(first.messages[0].content.includes('<file path="b.txt">'), false);
     assert.deepEqual(first.messages.at(-1), { role: 'user', content: prompt });
@@ -380,6 +393,297 @@ test('runAgent executes read_file and write_file calls in one step', async () =>
     await ws.cleanup();
   }
 });
+
+test(
+  'runAgent renders create_pdf results as drafts without touching the workspace',
+  { skip: !pdfBrowser && 'Chrome/Chromium is not available' },
+  async () => {
+    const ws = await makeWorkspace({ 'notes.md': '# Notes\n' });
+    const fake = await startFakeOllama({
+      chat: (body, res, index) => {
+        if (index === 0) {
+          sendNdjson(res, [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    function: {
+                      name: 'create_pdf',
+                      arguments: {
+                        path: 'docs/report',
+                        title: 'Weekly Report',
+                        content: '# Weekly Report\n\n- Finished **one** thing\n- Unicode check: ✓ ₹\n',
+                      },
+                    },
+                  },
+                ],
+              },
+              done: true,
+            },
+          ]);
+        } else {
+          sendNdjson(res, replyChunks('Created the PDF.'));
+        }
+      },
+    });
+
+    try {
+      const runId = randomUUID();
+      const events = [];
+      const result = await runAgent({
+        baseUrl: fake.url,
+        model: agentModel('fake-tools', ['completion', 'tools']),
+        effort: 'low',
+        workspace: ws.root,
+        files: [],
+        prompt: 'Make a PDF report.',
+        history: [],
+        onEvent: (event) => events.push(event),
+        appHome: ws.appHome,
+        runId,
+      });
+
+      assert.equal(fake.requests.length, 2);
+      assert.deepEqual(result.changed, []);
+      assert.equal(result.pdfs.length, 1);
+      const pdf = result.pdfs[0];
+      assert.deepEqual(
+        { path: pdf.path, name: pdf.name, title: pdf.title },
+        { path: 'docs/report.pdf', name: 'report.pdf', title: 'Weekly Report' },
+      );
+      assert.ok(pdf.size > 1000);
+      assert.match(pdf.id, /^[0-9a-f-]{36}$/);
+
+      // Nothing is written into the workspace until the user downloads the preview.
+      const pdfPath = path.join(ws.root, 'docs', 'report.pdf');
+      await assert.rejects(fs.access(pdfPath));
+      const draftPath = path.join(ws.appHome, 'drafts', `${pdf.id}.pdf`);
+      const bytes = await fs.readFile(draftPath);
+      assert.equal(bytes.subarray(0, 5).toString('latin1'), '%PDF-');
+      assert.equal(bytes.length, pdf.size);
+
+      const start = events.find((event) => event.type === 'tool_start');
+      assert.equal(start.name, 'create_pdf');
+      const end = events.find((event) => event.type === 'tool_end');
+      assert.equal(end.ok, true);
+      assert.equal(end.pdf.id, pdf.id);
+      assert.match(end.summary, /^PDF preview ready: docs\/report\.pdf .* not saved yet$/);
+      const pdfEvent = events.find((event) => event.type === 'pdf');
+      assert.equal(pdfEvent.pdf.id, pdf.id);
+      assert.equal(pdfEvent.pdf.path, 'docs/report.pdf');
+
+      const toolResult = fake.requests[1].messages.find((message) => message.role === 'tool');
+      assert.match(toolResult.content, /PDF preview ready: docs\/report\.pdf/);
+      assert.match(toolResult.content, /nothing has been written to the working folder/i);
+
+      await assert.rejects(readRunManifest(ws.appHome, runId), (error) => error.code === 'NOT_FOUND');
+    } finally {
+      await fake.close();
+      await ws.cleanup();
+    }
+  },
+);
+
+test('runAgent rejects unsafe or non-PDF create_pdf paths as a tool error', async () => {
+  const ws = await makeWorkspace({ 'a.txt': 'hello\n' });
+  const fake = await startFakeOllama({
+    chat: (body, res, index) => {
+      if (index === 0) {
+        sendNdjson(res, [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                { function: { name: 'create_pdf', arguments: { path: '../escape.pdf', content: '# nope' } } },
+                { function: { name: 'create_pdf', arguments: { path: 'report.txt', content: '# nope' } } },
+              ],
+            },
+            done: true,
+          },
+        ]);
+      } else {
+        sendNdjson(res, replyChunks('Could not create those PDFs.'));
+      }
+    },
+  });
+
+  try {
+    const events = [];
+    const result = await runAgent({
+      baseUrl: fake.url,
+      model: agentModel('fake-tools', ['completion', 'tools']),
+      effort: 'low',
+      workspace: ws.root,
+      files: [],
+      prompt: 'Make PDFs.',
+      history: [],
+      onEvent: (event) => events.push(event),
+      appHome: ws.appHome,
+      runId: randomUUID(),
+    });
+
+    const ends = events.filter((event) => event.type === 'tool_end');
+    assert.equal(ends.length, 2);
+    assert.deepEqual(ends.map((event) => event.ok), [false, false]);
+    assert.match(ends[0].error, /inside the workspace/);
+    assert.match(ends[1].error, /must end in \.pdf/);
+    assert.deepEqual(result.changed, []);
+    assert.deepEqual(result.pdfs, []);
+  } finally {
+    await fake.close();
+    await ws.cleanup();
+  }
+});
+
+test('detectPdfRequest recognises PDF creation requests and explicit paths', () => {
+  assert.equal(detectPdfRequest('Summarize the selected files.'), null);
+  assert.equal(detectPdfRequest('Summarize this pdf for me.'), null);
+  assert.deepEqual(detectPdfRequest('Make a PDF of the notes.'), { requestedPath: null });
+  assert.deepEqual(detectPdfRequest('Export it as a PDF please'), { requestedPath: null });
+  assert.deepEqual(detectPdfRequest('Create report.pdf from a.txt'), { requestedPath: 'report.pdf' });
+  assert.deepEqual(detectPdfRequest('Save the summary as weekly-summary.pdf'), {
+    requestedPath: 'weekly-summary.pdf',
+  });
+  assert.deepEqual(detectPdfRequest('Save it as "docs/final report.pdf"'), {
+    requestedPath: 'docs/final report.pdf',
+  });
+});
+
+test(
+  'chat-only models automatically export their Markdown reply as a PDF from a prompt alone',
+  { skip: !pdfBrowser && 'Chrome/Chromium is not available' },
+  async () => {
+    const ws = await makeWorkspace({ 'notes.txt': 'hello\n' });
+    const fake = await startFakeOllama({
+      chat: (body, res) => {
+        sendNdjson(
+          res,
+          replyChunks('# Weekly Update\n\nAll **good** — shipped the PDF exporter.\n\n- item one\n- item two\n'),
+        );
+      },
+    });
+
+    try {
+      const runId = randomUUID();
+      const events = [];
+      const result = await runAgent({
+        baseUrl: fake.url,
+        model: agentModel('fake-chat', ['completion']),
+        effort: 'low',
+        workspace: ws.root,
+        files: [],
+        prompt: 'Make a PDF summary about our weekly progress.',
+        history: [],
+        onEvent: (event) => events.push(event),
+        appHome: ws.appHome,
+        runId,
+      });
+
+      const systemPrompt = fake.requests[0].messages[0].content;
+      assert.match(systemPrompt, /No files are selected and none are attached/);
+      assert.match(systemPrompt, /PDF requests are mandatory deliverables/);
+      assert.match(systemPrompt, /Yantra will render your reply as a PDF preview/);
+      assert.match(systemPrompt, /Output ONLY the complete document in Markdown/);
+      assert.match(systemPrompt, /Premium PDF document standard/);
+      assert.match(systemPrompt, /900-1,500 words/);
+      assert.deepEqual(result.changed, []);
+      assert.deepEqual(result.proposals, []);
+      assert.equal(result.pdfs.length, 1);
+      const pdf = result.pdfs[0];
+      assert.equal(pdf.path, 'weekly-update.pdf');
+      assert.equal(pdf.name, 'weekly-update.pdf');
+
+      const pdfPath = path.join(ws.root, 'weekly-update.pdf');
+      await assert.rejects(fs.access(pdfPath));
+      const bytes = await fs.readFile(path.join(ws.appHome, 'drafts', `${pdf.id}.pdf`));
+      assert.equal(bytes.subarray(0, 5).toString('latin1'), '%PDF-');
+      assert.ok(bytes.length > 1000);
+
+      const start = events.find((event) => event.type === 'tool_start' && event.name === 'create_pdf');
+      assert.equal(start.args.path, 'weekly-update.pdf');
+      const end = events.find((event) => event.type === 'tool_end' && event.name === 'create_pdf');
+      assert.equal(end.ok, true);
+      assert.match(end.summary, /^PDF preview ready: weekly-update\.pdf/);
+      const pdfEvent = events.find((event) => event.type === 'pdf');
+      assert.equal(pdfEvent.pdf.id, pdf.id);
+    } finally {
+      await fake.close();
+      await ws.cleanup();
+    }
+  },
+);
+
+test(
+  'automatic PDF export honors explicit names, avoids overwriting auto names, and ignores non-PDF prompts',
+  { skip: !pdfBrowser && 'Chrome/Chromium is not available' },
+  async () => {
+    const ws = await makeWorkspace({ 'note.txt': 'hello\n', 'summary.pdf': 'old bytes' });
+    const fake = await startFakeOllama({
+      chat: (body, res) => {
+        const prompt = body.messages.at(-1).content;
+        if (/report\.pdf/.test(prompt)) {
+          sendNdjson(res, replyChunks('# Summary\n\nNew report body.\n'));
+        } else if (/make a pdf/i.test(prompt)) {
+          sendNdjson(res, replyChunks('# Summary\n\nSecond summary body.\n'));
+        } else {
+          sendNdjson(res, replyChunks('# Summary\n\nJust chatting.\n'));
+        }
+      },
+    });
+
+    try {
+      const runOnce = async (prompt) => {
+        const runId = randomUUID();
+        const events = [];
+        const result = await runAgent({
+          baseUrl: fake.url,
+          model: agentModel('fake-chat', ['completion']),
+          effort: 'low',
+          workspace: ws.root,
+          files: ['note.txt'],
+          prompt,
+          history: [],
+          onEvent: (event) => events.push(event),
+          appHome: ws.appHome,
+          runId,
+        });
+        return { runId, events, result };
+      };
+
+      // No PDF request: nothing is created.
+      const plain = await runOnce('Summarize the selected files.');
+      assert.deepEqual(plain.result.changed, []);
+      assert.deepEqual(plain.result.pdfs, []);
+      assert.equal(plain.events.some((event) => event.type === 'tool_start'), false);
+
+      // An explicit name becomes the suggested download path; the existing file is untouched.
+      const explicit = await runOnce('Save the summary as summary.pdf');
+      assert.deepEqual(explicit.result.changed, []);
+      assert.equal(explicit.result.pdfs.length, 1);
+      assert.equal(explicit.result.pdfs[0].path, 'summary.pdf');
+      const explicitDraft = await fs.readFile(
+        path.join(ws.appHome, 'drafts', `${explicit.result.pdfs[0].id}.pdf`),
+      );
+      assert.equal(explicitDraft.subarray(0, 5).toString('latin1'), '%PDF-');
+      assert.equal(await fs.readFile(path.join(ws.root, 'summary.pdf'), 'utf8'), 'old bytes');
+
+      // Auto name collides with existing summary.pdf, so summary-2.pdf is suggested; unsafe paths fall back.
+      const auto = await runOnce('Make a PDF from "../escape.pdf" please.');
+      assert.deepEqual(auto.result.changed, []);
+      assert.equal(auto.result.pdfs.length, 1);
+      assert.equal(auto.result.pdfs[0].path, 'summary-2.pdf');
+      await assert.rejects(fs.access(path.join(ws.root, 'summary-2.pdf')));
+      assert.equal(await fs.readFile(path.join(ws.root, 'summary.pdf'), 'utf8'), 'old bytes');
+      await assert.rejects(fs.access(path.join(path.dirname(ws.root), 'escape.pdf')));
+    } finally {
+      await fake.close();
+      await ws.cleanup();
+    }
+  },
+);
 
 test('chat-only thinking models propose edits, pass think settings, and can be applied + undone', async () => {
   const ws = await makeWorkspace({ 'a.txt': 'hello world\n', 'b.txt': 'keep me\n' });

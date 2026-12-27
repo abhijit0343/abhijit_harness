@@ -1,17 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, shell } from 'electron';
-import { createAbhiServer } from '../src/app.js';
+import { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, session, shell } from 'electron';
+import { createYantraServer } from '../src/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const ICON_PATH = path.join(ROOT, 'assets', 'icon.png');
-const DEV = Boolean(process.env.ABHI_DEVTOOLS);
+const DEV = Boolean(process.env.YANTRA_DEVTOOLS || process.env.ABHI_DEVTOOLS);
+const debugPort = process.env.YANTRA_REMOTE_DEBUG_PORT || process.env.ABHI_REMOTE_DEBUG_PORT;
 
-app.setName('Abhi');
-if (process.env.ABHI_REMOTE_DEBUG_PORT) {
-  app.commandLine.appendSwitch('remote-debugging-port', String(process.env.ABHI_REMOTE_DEBUG_PORT));
+app.setName('Yantra');
+const legacyProfile = path.join(app.getPath('appData'), 'Abhi');
+if (fs.existsSync(legacyProfile) && !fs.existsSync(app.getPath('userData'))) {
+  app.setPath('userData', legacyProfile);
+}
+if (debugPort) {
+  app.commandLine.appendSwitch('remote-debugging-port', debugPort);
 }
 
 let mainWindow = null;
@@ -65,7 +70,7 @@ function registerIpc() {
       }
     }
     const options = {
-      title: 'Choose a folder for Abhi',
+      title: 'Choose a folder for Yantra',
       defaultPath,
       buttonLabel: 'Open folder',
       properties: ['openDirectory', 'createDirectory'],
@@ -76,8 +81,33 @@ function registerIpc() {
   });
 }
 
+function isYantraUrl(url) {
+  if (!baseUrl || typeof url !== 'string') return false;
+  return url === baseUrl || url.startsWith(`${baseUrl}/`) || url.startsWith(`${baseUrl}?`) || url.startsWith(`${baseUrl}#`);
+}
+
+function configureMediaPermissions() {
+  const ses = session.defaultSession;
+  // Allow microphone capture for voice dictation, but only for Yantra's own local UI.
+  ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (permission !== 'media') {
+      callback(false);
+      return;
+    }
+    const source = details?.requestingUrl || webContents?.getURL?.() || '';
+    const types = details?.mediaTypes;
+    const wantsAudio = !Array.isArray(types) || types.length === 0 || types.includes('audio');
+    callback(wantsAudio && isYantraUrl(source));
+  });
+  ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) => {
+    if (permission !== 'media') return false;
+    const source = details?.requestingUrl || requestingOrigin || '';
+    return isYantraUrl(source);
+  });
+}
+
 async function startBackend() {
-  serverHandle = await createAbhiServer();
+  serverHandle = await createYantraServer();
   await new Promise((resolve, reject) => {
     serverHandle.server.once('error', reject);
     serverHandle.server.listen(0, '127.0.0.1', resolve);
@@ -118,7 +148,7 @@ function createWindow() {
     minWidth: 940,
     minHeight: 620,
     show: false,
-    title: 'Abhi',
+    title: 'Yantra',
     icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
     backgroundColor: dark ? '#121210' : '#f3f2ee',
     frame: false,
@@ -130,6 +160,8 @@ function createWindow() {
       sandbox: true,
       spellcheck: false,
       webSecurity: true,
+      // Enables Chromium's built-in PDF viewer so /api/pdf drafts render in the preview iframe.
+      plugins: true,
     },
   });
   mainWindow = win;
@@ -177,17 +209,18 @@ app.whenReady().then(async () => {
   try {
     await startBackend();
   } catch (error) {
-    dialog.showErrorBox('Abhi could not start', String(error?.message || error));
+    dialog.showErrorBox('Yantra could not start', String(error?.message || error));
     app.quit();
     return;
   }
+  configureMediaPermissions();
   createWindow();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0 && baseUrl) createWindow();
   });
 }).catch((error) => {
-  dialog.showErrorBox('Abhi could not start', String(error?.stack || error));
+  dialog.showErrorBox('Yantra could not start', String(error?.stack || error));
   app.quit();
 });
 

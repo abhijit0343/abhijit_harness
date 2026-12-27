@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Abhi desktop launcher — starts the Electron app with no terminal window.
+# Yantra desktop launcher — starts the Electron app with no terminal window.
 set -euo pipefail
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -11,19 +11,19 @@ done
 DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 ELECTRON="$DIR/node_modules/electron/dist/electron"
 
-LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/abhi"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/yantra"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/desktop.log"
 
 fail() {
-  echo "[abhi] $1" >&2
+  echo "[yantra] $1" >&2
   if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     exit 1
   fi
   if command -v zenity >/dev/null 2>&1; then
-    zenity --error --title="Abhi" --text="$1" --no-markup >/dev/null 2>&1 || true
+    zenity --error --title="Yantra" --text="$1" --no-markup >/dev/null 2>&1 || true
   elif command -v notify-send >/dev/null 2>&1; then
-    notify-send "Abhi" "$1" >/dev/null 2>&1 || true
+    notify-send "Yantra" "$1" >/dev/null 2>&1 || true
   fi
   exit 1
 }

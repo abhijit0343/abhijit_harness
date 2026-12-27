@@ -1,5 +1,6 @@
 const MAX_SELECTED_FILES = 40;
 const PROMPT_LIMIT = 20000;
+const VOICE_MAX_SECONDS = 120;
 const MODEL_KEY = 'abhi.model';
 const EFFORT_KEY = 'abhi.effort';
 
@@ -20,6 +21,10 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>',
   stop:
     '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  mic:
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg>',
+  spinner:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>',
   maximize:
     '<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
   restore:
@@ -54,8 +59,26 @@ const state = {
   paintFrame: null,
   pickerWaiting: false,
   modalBusy: false,
+  previewPdf: null,
   stick: true,
   lastPaintMs: 0,
+  voice: {
+    checked: false,
+    available: false,
+    supported: false,
+    ready: false,
+    status: 'idle',
+    model: '',
+    error: null,
+    mediaRecorder: null,
+    stream: null,
+    chunks: [],
+    timer: null,
+    maxTimer: null,
+    startedAt: 0,
+    abortController: null,
+    warmupRequested: false,
+  },
 };
 
 const els = {};
@@ -511,6 +534,17 @@ function saveChat() {
       runId: message.runId || null,
       changed: Array.isArray(message.changed) ? message.changed : [],
       proposals: Array.isArray(message.proposals) ? message.proposals : [],
+      pdfs: Array.isArray(message.pdfs)
+        ? message.pdfs.map((pdf) => ({
+            id: pdf.id,
+            path: pdf.path,
+            name: pdf.name || '',
+            title: pdf.title || '',
+            size: Number(pdf.size) || 0,
+            saved: Boolean(pdf.saved),
+            discarded: Boolean(pdf.discarded),
+          }))
+        : [],
       applied: Boolean(message.applied),
       undone: Boolean(message.undone),
       model: message.model || null,
@@ -560,6 +594,19 @@ function loadStoredChat(wsPath) {
       runId: typeof raw.runId === 'string' ? raw.runId : null,
       changed: Array.isArray(raw.changed) ? raw.changed.filter((p) => typeof p === 'string') : [],
       proposals: Array.isArray(raw.proposals) ? raw.proposals.filter((p) => p && typeof p.path === 'string') : [],
+      pdfs: Array.isArray(raw.pdfs)
+        ? raw.pdfs
+            .filter((pdf) => pdf && typeof pdf.id === 'string' && typeof pdf.path === 'string')
+            .map((pdf) => ({
+              id: pdf.id,
+              path: pdf.path,
+              name: typeof pdf.name === 'string' && pdf.name ? pdf.name : pdf.path.split('/').pop() || pdf.path,
+              title: typeof pdf.title === 'string' ? pdf.title : '',
+              size: Number(pdf.size) || 0,
+              saved: Boolean(pdf.saved),
+              discarded: Boolean(pdf.discarded),
+            }))
+        : [],
       applied: Boolean(raw.applied),
       undone: Boolean(raw.undone),
       model: typeof raw.model === 'string' ? raw.model : null,
@@ -602,6 +649,7 @@ function applyWorkspaceData(data, { force = false } = {}) {
   state.dirFiles = index.dirFiles;
 
   if (changed) {
+    if (els.pdfModal && !els.pdfModal.hidden) closePdfPreview();
     state.expandedDirs.clear();
     state.searchQuery = '';
     if (els.fileSearch) els.fileSearch.value = '';
@@ -933,7 +981,7 @@ async function browseWorkspace() {
   if (state.pickerWaiting || state.modalBusy) return;
   showWsError('');
   const startPath = els.wsPathInput.value.trim() || currentWorkspacePath() || '';
-  const desktop = window.abhiDesktop;
+  const desktop = window.yantraDesktop;
 
   if (desktop?.isDesktop && typeof desktop.pickFolder === 'function') {
     state.pickerWaiting = true;
@@ -982,6 +1030,7 @@ function toolLabel(name) {
   if (name === 'read_file') return 'Read';
   if (name === 'replace_in_file') return 'Edit';
   if (name === 'write_file') return 'Write';
+  if (name === 'create_pdf') return 'PDF';
   return 'Tool';
 }
 
@@ -998,6 +1047,119 @@ function createToolRow(tool) {
   row.append(text);
   row.title = [tool.name, tool.path, tool.summary, tool.error].filter(Boolean).join('\n');
   return row;
+}
+
+function normalizePdfEntry(raw) {
+  if (!raw || typeof raw.id !== 'string' || typeof raw.path !== 'string') return null;
+  return {
+    id: raw.id,
+    path: raw.path,
+    name: typeof raw.name === 'string' && raw.name ? raw.name : raw.path.split('/').pop() || raw.path,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    size: Number(raw.size) || 0,
+    saved: Boolean(raw.saved),
+    discarded: Boolean(raw.discarded),
+  };
+}
+
+function mergePdfs(existing, incoming) {
+  const current = Array.isArray(existing) ? existing : [];
+  const previous = new Map(current.map((pdf) => [pdf.id, pdf]));
+  const merged = [];
+  for (const raw of Array.isArray(incoming) ? incoming : []) {
+    const next = normalizePdfEntry(raw);
+    if (!next) continue;
+    const old = previous.get(next.id);
+    if (old) {
+      next.saved = Boolean(old.saved);
+      next.discarded = Boolean(old.discarded);
+      previous.delete(next.id);
+    }
+    merged.push(next);
+  }
+  if (!merged.length) return current;
+  for (const leftover of previous.values()) merged.push(leftover);
+  return merged;
+}
+
+function findPdf(msg, pdfId) {
+  return (Array.isArray(msg.pdfs) ? msg.pdfs : []).find((pdf) => pdf.id === pdfId) || null;
+}
+
+function messageRoot(msg) {
+  if (!els.messages) return null;
+  for (const root of els.messages.children) {
+    if (root.dataset.id === msg.id) return root;
+  }
+  return null;
+}
+
+function pdfStatusLabel(pdf) {
+  if (pdf.discarded) return 'Discarded';
+  if (pdf.saved) return 'Saved to folder';
+  return 'Preview only — not saved';
+}
+
+function paintPdfs(ui, msg) {
+  const container = ui.pdfs;
+  if (!container) return;
+  const pdfs = Array.isArray(msg.pdfs) ? msg.pdfs : [];
+  container.hidden = pdfs.length === 0;
+  const sig = JSON.stringify(
+    pdfs.map((pdf) => [pdf.id, pdf.path, pdf.name, pdf.size, Boolean(pdf.saved), Boolean(pdf.discarded)]),
+  );
+  if (ui.pdfsSig === sig) return;
+  ui.pdfsSig = sig;
+  container.replaceChildren();
+
+  for (const pdf of pdfs) {
+    const card = el('div', `pdf-card${pdf.saved ? ' saved' : ''}${pdf.discarded ? ' discarded' : ''}`);
+    const badge = el('span', 'pdf-badge', 'PDF');
+    badge.setAttribute('aria-hidden', 'true');
+
+    const info = el('div', 'pdf-info');
+    const nameRow = el('div', 'pdf-name-row');
+    nameRow.append(el('span', 'pdf-name', pdf.name || pdf.path));
+    const statusClass = pdf.discarded ? ' discarded' : pdf.saved ? ' saved' : '';
+    nameRow.append(el('span', `pdf-status${statusClass}`, pdfStatusLabel(pdf)));
+    info.append(nameRow);
+    const metaBits = [pdf.path, pdf.size ? formatBytes(pdf.size) : ''].filter(Boolean);
+    info.append(el('div', 'pdf-meta', metaBits.join(' · ')));
+
+    card.append(badge, info);
+
+    const actions = el('div', 'pdf-actions');
+    if (!pdf.discarded) {
+      const view = el('button', 'mini-btn', 'View');
+      view.type = 'button';
+      view.dataset.action = 'view-pdf';
+      view.dataset.pdfId = pdf.id;
+      view.title = 'View this PDF inside Yantra';
+      actions.append(view);
+      const review = el('button', 'mini-btn', 'Review · 5 agents');
+      review.type = 'button';
+      review.dataset.action = 'review-pdf';
+      review.dataset.pdfId = pdf.id;
+      review.title = 'Run five independent text reviews with the selected model';
+      actions.append(review);
+      if (!pdf.saved) {
+        const download = el('button', 'mini-btn primary', 'Download');
+        download.type = 'button';
+        download.dataset.action = 'download-pdf';
+        download.dataset.pdfId = pdf.id;
+        download.title = `Save ${pdf.path} into the open folder (you can undo this afterwards)`;
+        actions.append(download);
+        const discard = el('button', 'mini-btn', 'Discard');
+        discard.type = 'button';
+        discard.dataset.action = 'discard-pdf';
+        discard.dataset.pdfId = pdf.id;
+        discard.title = 'Discard this preview without saving anything';
+        actions.append(discard);
+      }
+    }
+    card.append(actions);
+    container.append(card);
+  }
 }
 
 function paintActions(container, msg) {
@@ -1084,6 +1246,7 @@ function paintAssistant(root, msg) {
   if (error && ui.error.textContent !== error) ui.error.textContent = error;
 
   ui.stopped.hidden = !msg.stopped || Boolean(error);
+  paintPdfs(ui, msg);
   paintActions(ui.actions, msg);
 }
 
@@ -1101,7 +1264,7 @@ function createMessageEl(msg) {
   img.alt = '';
   img.width = 18;
   img.height = 18;
-  head.append(img, el('span', 'msg-author', 'Abhi'));
+  head.append(img, el('span', 'msg-author', 'Yantra'));
   if (msg.model) {
     const tag = el('span', 'msg-tag', msg.model);
     tag.title = `${msg.model}${msg.effort ? ` · ${capitalize(msg.effort)} effort` : ''}`;
@@ -1124,10 +1287,12 @@ function createMessageEl(msg) {
   error.hidden = true;
   const stopped = el('div', 'msg-stopped', 'Stopped.');
   stopped.hidden = true;
+  const pdfs = el('div', 'pdf-list');
+  pdfs.hidden = true;
   const actions = el('div', 'msg-actions');
   actions.hidden = true;
 
-  root.append(head, thinking, tools, body, warnings, error, stopped, actions);
+  root.append(head, thinking, tools, body, warnings, error, stopped, pdfs, actions);
   root._ui = {
     thinking,
     thinkingSummary: summary,
@@ -1140,6 +1305,8 @@ function createMessageEl(msg) {
     warnSig: null,
     error,
     stopped,
+    pdfs,
+    pdfsSig: null,
     actions,
   };
   paintAssistant(root, msg);
@@ -1243,11 +1410,21 @@ function processStreamEvent(event, msg) {
       msg.proposals = Array.isArray(event.files) ? event.files : [];
       schedulePaint(true);
       break;
+    case 'pdf': {
+      const pdf = normalizePdfEntry(event.pdf);
+      if (pdf) {
+        if (!Array.isArray(msg.pdfs)) msg.pdfs = [];
+        if (!msg.pdfs.some((item) => item.id === pdf.id)) msg.pdfs.push(pdf);
+      }
+      schedulePaint(true);
+      break;
+    }
     case 'done':
       msg.streaming = false;
       if (event.runId) msg.runId = event.runId;
       if (Array.isArray(event.changed)) msg.changed = event.changed;
       if (Array.isArray(event.proposals)) msg.proposals = event.proposals;
+      if (Array.isArray(event.pdfs)) msg.pdfs = mergePdfs(msg.pdfs, event.pdfs);
       msg.usage = event.usage || null;
       msg.durationMs = typeof event.durationMs === 'number' ? event.durationMs : null;
       schedulePaint(true);
@@ -1300,13 +1477,15 @@ function setRunning(running) {
   renderModels();
   renderEffort();
   renderChips();
+  renderVoiceButton();
   updateComposerState();
   updateStatusLine();
 }
 
-async function sendMessage() {
+async function sendMessage(reviewId) {
   if (state.running) return;
-  const prompt = els.prompt.value.trim();
+  if (state.voice.status !== 'idle') cancelVoice();
+  const prompt = reviewId ? 'Use 5 agents to review this PDF and tell me whether it is OK.' : els.prompt.value.trim();
   if (!prompt) return;
   if (prompt.length > PROMPT_LIMIT) {
     toast(`That prompt is too long. Keep it under ${PROMPT_LIMIT.toLocaleString('en-US')} characters.`);
@@ -1319,10 +1498,12 @@ async function sendMessage() {
   }
 
   const history = buildHistory(state.messages);
+  const pdfId = reviewId || state.messages.flatMap((message) => message.pdfs || [])
+    .findLast((pdf) => !pdf.discarded)?.id;
   const files = [...state.selectedFiles];
   const effort = state.effort;
 
-  els.prompt.value = '';
+  if (!reviewId) els.prompt.value = '';
   autoGrowPrompt();
   updateComposerState();
 
@@ -1341,6 +1522,7 @@ async function sendMessage() {
     runId: null,
     changed: [],
     proposals: [],
+    pdfs: [],
     applied: false,
     undone: false,
     model: model.name,
@@ -1363,7 +1545,7 @@ async function sendMessage() {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: model.name, effort, files, prompt, history }),
+      body: JSON.stringify({ model: model.name, effort, files, prompt, history, pdfId }),
       signal: state.abortController.signal,
     });
     if (!response.ok) {
@@ -1455,6 +1637,146 @@ function updateModalAvailability() {
   setModalBusy(false);
 }
 
+async function refreshWorkspaceTree() {
+  const wsPath = currentWorkspacePath();
+  if (!wsPath) return;
+  try {
+    const response = await fetch('/api/workspace', { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || (data.workspace?.path || null) !== wsPath) return;
+    state.workspace = data.workspace;
+    state.tree = Array.isArray(data.tree) ? data.tree : [];
+    state.totalFiles = Number(data.totalFiles) || 0;
+    state.treeTruncated = Boolean(data.truncated);
+    state.recent = Array.isArray(data.recent) ? data.recent : state.recent;
+    const index = buildIndex(state.tree);
+    state.allFiles = index.allFiles;
+    state.dirFiles = index.dirFiles;
+    const existing = new Set(state.allFiles.map((file) => file.path));
+    state.selectedFiles = new Set(
+      [...state.selectedFiles].filter((filePath) => existing.has(filePath)).slice(0, MAX_SELECTED_FILES),
+    );
+    saveSelectedFiles();
+    renderTree();
+    renderChips();
+    updateStatusLine();
+  } catch {
+    // Refreshing the file tree is best-effort.
+  }
+}
+
+function currentPreviewPdf() {
+  const info = state.previewPdf;
+  if (!info) return null;
+  const msg = findMessage(info.msgId);
+  if (!msg) return null;
+  const pdf = findPdf(msg, info.pdfId);
+  return pdf ? { msg, pdf } : null;
+}
+
+function updatePdfModal() {
+  const current = currentPreviewPdf();
+  if (!current || current.pdf.discarded) {
+    closePdfPreview();
+    return;
+  }
+  const { pdf } = current;
+  const status = pdf.saved
+    ? 'Saved to the folder'
+    : pdf.discarded
+      ? 'Discarded'
+      : 'Preview only — not saved yet';
+  els.pdfModalNote.textContent = [pdf.path, pdf.size ? formatBytes(pdf.size) : '', status].filter(Boolean).join(' · ');
+  els.pdfDownloadBtn.hidden = pdf.saved || pdf.discarded;
+  els.pdfDownloadBtn.disabled = false;
+  els.pdfDownloadBtn.textContent = 'Download';
+  els.pdfDiscardBtn.hidden = pdf.saved || pdf.discarded;
+  els.pdfDiscardBtn.disabled = false;
+  els.pdfDiscardBtn.textContent = 'Discard';
+}
+
+function openPdfPreview(msg, pdf) {
+  if (!pdf || pdf.discarded) return;
+  state.previewPdf = { msgId: msg.id, pdfId: pdf.id };
+  els.pdfModalTitle.textContent = pdf.name || pdf.path;
+  const url = `/api/pdf/${encodeURIComponent(pdf.id)}`;
+  els.pdfFrame.src = url;
+  els.pdfOpenLink.href = url;
+  els.pdfModal.hidden = false;
+  updatePdfModal();
+}
+
+function closePdfPreview() {
+  state.previewPdf = null;
+  if (!els.pdfModal) return;
+  els.pdfModal.hidden = true;
+  els.pdfFrame.removeAttribute('src');
+}
+
+async function downloadPdf(msg, pdf, button) {
+  if (!pdf || pdf.saved || pdf.discarded) return;
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Saving…';
+  }
+  try {
+    const response = await fetch(`/api/pdf/${encodeURIComponent(pdf.id)}/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId: msg.runId || undefined }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `Could not save the PDF (HTTP ${response.status}).`);
+    pdf.saved = true;
+    if (data.runId && !msg.runId) msg.runId = data.runId;
+    if (typeof data.path === 'string' && data.path) {
+      if (!Array.isArray(msg.changed)) msg.changed = [];
+      if (!msg.changed.includes(data.path)) msg.changed.push(data.path);
+    }
+    if (!data.workspace || data.workspace === currentWorkspacePath()) await refreshWorkspaceTree();
+    const root = messageRoot(msg);
+    if (root) paintAssistant(root, msg);
+    saveChat();
+    toast(`Saved ${data.path || pdf.path} to the folder. You can undo this anytime.`);
+    if (state.previewPdf?.pdfId === pdf.id) updatePdfModal();
+  } catch (error) {
+    const root = messageRoot(msg);
+    if (root) paintAssistant(root, msg);
+    if (state.previewPdf?.pdfId === pdf.id) updatePdfModal();
+    toast(error.message || 'Could not save the PDF.');
+  }
+}
+
+async function discardPdf(msg, pdf, button) {
+  if (!pdf || pdf.saved || pdf.discarded) return;
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Discarding…';
+  }
+  try {
+    const response = await fetch(`/api/pdf/${encodeURIComponent(pdf.id)}/discard`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok && response.status !== 404) {
+      throw new Error(data.error || `Could not discard the PDF (HTTP ${response.status}).`);
+    }
+    pdf.discarded = true;
+    const root = messageRoot(msg);
+    if (root) paintAssistant(root, msg);
+    saveChat();
+    toast(`Discarded ${pdf.name || pdf.path}. Nothing was saved.`);
+    if (state.previewPdf?.pdfId === pdf.id) closePdfPreview();
+  } catch (error) {
+    const root = messageRoot(msg);
+    if (root) paintAssistant(root, msg);
+    if (state.previewPdf?.pdfId === pdf.id) updatePdfModal();
+    toast(error.message || 'Could not discard the PDF.');
+  }
+}
+
 async function undoMessage(msg, button) {
   if (state.running || !msg.runId) return;
   button.disabled = true;
@@ -1468,10 +1790,17 @@ async function undoMessage(msg, button) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'Could not undo the changes.');
     msg.undone = true;
-    const root = button.closest('.msg');
+    const restored = new Set(Array.isArray(data.files) ? data.files : []);
+    if (Array.isArray(msg.pdfs)) {
+      for (const pdf of msg.pdfs) {
+        if (pdf.saved && restored.has(pdf.path)) pdf.saved = false;
+      }
+    }
+    const root = messageRoot(msg) || button.closest('.msg');
     if (root) paintAssistant(root, msg);
+    await refreshWorkspaceTree();
     saveChat();
-    const count = Array.isArray(data.files) ? data.files.length : 0;
+    const count = restored.size;
     toast(`Restored ${count} file${count === 1 ? '' : 's'}.`);
   } catch (error) {
     button.disabled = false;
@@ -1504,6 +1833,410 @@ async function applyMessage(msg, button) {
     button.textContent = 'Apply changes';
     toast(error.message || 'Could not apply the proposed changes.');
   }
+}
+
+/* ---------- Voice dictation ---------- */
+
+function voiceStatusText() {
+  const voice = state.voice;
+  if (voice.status === 'requesting') return 'Waiting for microphone permission…';
+  if (voice.status === 'recording') {
+    const elapsed = (Date.now() - voice.startedAt) / 1000;
+    return `Listening… ${formatDuration(elapsed)} · click the mic to stop`;
+  }
+  if (voice.status === 'transcribing') {
+    return voice.ready
+      ? 'Transcribing voice…'
+      : 'Transcribing voice… preparing the speech model (first use only)';
+  }
+  return '';
+}
+
+function renderVoiceButton() {
+  const button = els.voiceBtn;
+  const icon = els.voiceIcon;
+  if (!button || !icon) return;
+  const voice = state.voice;
+  const recording = voice.status === 'recording';
+  const busy = voice.status === 'requesting' || voice.status === 'transcribing';
+  button.classList.toggle('recording', recording);
+  button.classList.toggle('busy', busy);
+  button.setAttribute('aria-pressed', recording ? 'true' : 'false');
+  icon.innerHTML = recording ? ICONS.stop : busy ? ICONS.spinner : ICONS.mic;
+
+  let title = 'Dictate prompt (voice to text)';
+  if (recording) title = 'Stop recording and transcribe';
+  else if (voice.status === 'requesting') title = 'Cancel microphone request';
+  else if (voice.status === 'transcribing') title = 'Cancel transcription';
+  else if (!voice.checked) title = 'Checking voice input…';
+  else if (!voice.supported) title = 'Microphone recording is not supported in this window';
+  else if (!voice.available) title = `Voice input unavailable${voice.error ? `: ${voice.error}` : ''}`;
+  else if (state.running) title = 'Wait for the current response to finish';
+  button.title = title;
+  button.setAttribute('aria-label', recording ? 'Stop recording' : busy ? 'Cancel voice input' : 'Dictate prompt');
+  const idleBlocked = state.running || !voice.checked || !voice.supported || !voice.available;
+  button.disabled = !recording && !busy && idleBlocked;
+}
+
+function resetVoice() {
+  const voice = state.voice;
+  clearInterval(voice.timer);
+  voice.timer = null;
+  clearTimeout(voice.maxTimer);
+  voice.maxTimer = null;
+  if (voice.stream) {
+    voice.stream.getTracks().forEach((track) => track.stop());
+    voice.stream = null;
+  }
+  voice.mediaRecorder = null;
+  voice.chunks = [];
+  voice.abortController = null;
+  voice.status = 'idle';
+  renderVoiceButton();
+  updateStatusLine();
+}
+
+function cancelVoice() {
+  const voice = state.voice;
+  if (voice.status === 'idle') return;
+  const controller = voice.abortController;
+  voice.abortController = null;
+  controller?.abort();
+  const recorder = voice.mediaRecorder;
+  voice.status = 'idle';
+  voice.mediaRecorder = null;
+  if (recorder && recorder.state !== 'inactive') {
+    try {
+      recorder.stop();
+    } catch {
+      // recorder already stopped
+    }
+  }
+  resetVoice();
+}
+
+function pickAudioMimeType() {
+  if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+  for (const type of ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return '';
+}
+
+function writeAscii(view, offset, text) {
+  for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+}
+
+function encodePcm16Wav(samples, sampleRate) {
+  const dataSize = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  writeAscii(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(view, 8, 'WAVE');
+  writeAscii(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i += 1) {
+    const sample = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function blobToWav16k(blob) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!AudioCtx || !OfflineCtx) throw new Error('This window cannot process audio recordings.');
+  const arrayBuffer = await blob.arrayBuffer();
+  const playback = new AudioCtx();
+  let decoded;
+  try {
+    decoded = await playback.decodeAudioData(arrayBuffer);
+  } finally {
+    try {
+      await playback.close?.();
+    } catch {
+      // already closed
+    }
+  }
+  const targetRate = 16000;
+  const frameCount = Math.max(1, Math.ceil(decoded.duration * targetRate));
+  const offline = new OfflineCtx(1, frameCount, targetRate);
+  const mono = offline.createBuffer(1, decoded.length, decoded.sampleRate);
+  const monoData = mono.getChannelData(0);
+  const channelCount = Math.max(1, decoded.numberOfChannels);
+  const gain = 1 / channelCount;
+  for (let channel = 0; channel < channelCount; channel += 1) {
+    const channelData = decoded.getChannelData(channel);
+    for (let i = 0; i < channelData.length; i += 1) monoData[i] += channelData[i] * gain;
+  }
+  const source = offline.createBufferSource();
+  source.buffer = mono;
+  source.connect(offline.destination);
+  source.start(0);
+  const rendered = await offline.startRendering();
+  return encodePcm16Wav(rendered.getChannelData(0), targetRate);
+}
+
+function insertTranscript(text) {
+  const prompt = els.prompt;
+  const value = prompt.value;
+  const start = prompt.selectionStart ?? value.length;
+  const end = prompt.selectionEnd ?? start;
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  let insert = text;
+  if (before && !/\s$/.test(before) && !/^[.,!?;:)]/.test(insert)) insert = ` ${insert}`;
+  if (after && !/^\s/.test(after) && !/[.,;:!?)]$/.test(insert)) insert = `${insert} `;
+
+  const available = PROMPT_LIMIT - before.length - after.length;
+  if (available <= 0) {
+    toast(`The prompt is already at its ${PROMPT_LIMIT.toLocaleString('en-US')} character limit.`);
+    return;
+  }
+  let truncated = false;
+  if (insert.length > available) {
+    insert = `${insert.slice(0, Math.max(0, available - 1)).trimEnd()}…`;
+    truncated = true;
+  }
+  prompt.value = before + insert + after;
+  const cursor = before.length + insert.length;
+  try {
+    prompt.setSelectionRange(cursor, cursor);
+  } catch {
+    // selection not supported
+  }
+  autoGrowPrompt();
+  updateComposerState();
+  prompt.focus();
+  if (truncated) toast('Prompt limit reached — only part of the dictation was inserted.');
+}
+
+async function finishVoiceRecording() {
+  const voice = state.voice;
+  if (voice.status !== 'transcribing') return;
+  const chunks = voice.chunks.slice();
+  const recorder = voice.mediaRecorder;
+  voice.chunks = [];
+  voice.mediaRecorder = null;
+  if (voice.stream) {
+    voice.stream.getTracks().forEach((track) => track.stop());
+    voice.stream = null;
+  }
+  const blob = new Blob(chunks, { type: recorder?.mimeType || chunks[0]?.type || 'audio/webm' });
+  if (!blob.size) {
+    resetVoice();
+    toast("Didn't catch any speech — try speaking again.");
+    return;
+  }
+
+  const controller = new AbortController();
+  voice.abortController = controller;
+  try {
+    const wav = await blobToWav16k(blob);
+    if (controller.signal.aborted || voice.status !== 'transcribing') return;
+    const response = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wav,
+      signal: controller.signal,
+    });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch {
+      // keep empty payload
+    }
+    if (!response.ok) throw new Error(data?.error || `Transcription failed (HTTP ${response.status}).`);
+    if (controller.signal.aborted || voice.status !== 'transcribing') return;
+    const text = String(data.text || '').trim();
+    voice.ready = true;
+    resetVoice();
+    if (!text) {
+      toast("Didn't catch any speech — try speaking a little closer to the mic.");
+      return;
+    }
+    insertTranscript(text);
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === 'AbortError') return;
+    resetVoice();
+    let message = error?.message || 'Could not transcribe the recording.';
+    if (/decode|unable to decode/i.test(message)) message = 'Could not read that recording. Please try again.';
+    else if (/fetch|network/i.test(message)) message = 'Could not reach the voice service. Make sure Yantra is still running.';
+    toast(message);
+  }
+}
+
+function stopVoiceRecording() {
+  const voice = state.voice;
+  if (voice.status !== 'recording') return;
+  clearInterval(voice.timer);
+  voice.timer = null;
+  clearTimeout(voice.maxTimer);
+  voice.maxTimer = null;
+  voice.status = 'transcribing';
+  renderVoiceButton();
+  updateStatusLine();
+  const recorder = voice.mediaRecorder;
+  if (!recorder || recorder.state === 'inactive') {
+    finishVoiceRecording().catch(() => {});
+    return;
+  }
+  try {
+    recorder.stop();
+  } catch {
+    finishVoiceRecording().catch(() => {});
+  }
+}
+
+async function startVoiceRecording() {
+  const voice = state.voice;
+  voice.error = null;
+  voice.status = 'requesting';
+  renderVoiceButton();
+  updateStatusLine();
+
+  // Warm the speech model while the user speaks so the first-use download overlaps.
+  if (!voice.ready && !voice.warmupRequested) {
+    voice.warmupRequested = true;
+    fetch('/api/voice/warmup', { method: 'POST' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (data?.ready) voice.ready = true;
+      })
+      .catch(() => {});
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+  } catch (error) {
+    if (voice.status !== 'requesting') return;
+    resetVoice();
+    const name = error?.name || '';
+    let message = 'Could not access the microphone. Check your system audio settings and try again.';
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      message = 'Microphone access was blocked. Allow microphone access for Yantra and try again.';
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      message = 'No microphone was found. Connect one and try again.';
+    } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+      message = 'The microphone is busy or unavailable. Close other apps using it and try again.';
+    } else if (name === 'OverconstrainedError') {
+      message = 'The microphone could not satisfy the requested audio settings.';
+    }
+    toast(message);
+    return;
+  }
+
+  if (voice.status !== 'requesting') {
+    stream.getTracks().forEach((track) => track.stop());
+    return;
+  }
+
+  let recorder;
+  try {
+    const mimeType = pickAudioMimeType();
+    recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  } catch {
+    stream.getTracks().forEach((track) => track.stop());
+    resetVoice();
+    toast('Could not start recording from this microphone.');
+    return;
+  }
+
+  voice.stream = stream;
+  voice.mediaRecorder = recorder;
+  voice.chunks = [];
+  voice.startedAt = Date.now();
+  recorder.addEventListener('dataavailable', (event) => {
+    if (event.data && event.data.size > 0) state.voice.chunks.push(event.data);
+  });
+  recorder.addEventListener('stop', () => {
+    finishVoiceRecording().catch(() => {});
+  });
+  recorder.addEventListener('error', () => {
+    if (state.voice.status === 'recording' || state.voice.status === 'transcribing') {
+      resetVoice();
+      toast('The microphone stopped unexpectedly. Try recording again.');
+    }
+  });
+  try {
+    recorder.start(250);
+  } catch {
+    stream.getTracks().forEach((track) => track.stop());
+    resetVoice();
+    toast('Could not start recording from this microphone.');
+    return;
+  }
+
+  voice.status = 'recording';
+  clearInterval(voice.timer);
+  voice.timer = setInterval(updateStatusLine, 1000);
+  clearTimeout(voice.maxTimer);
+  voice.maxTimer = setTimeout(() => {
+    if (state.voice.status === 'recording') {
+      toast('Recording stopped at the 2 minute limit.');
+      stopVoiceRecording();
+    }
+  }, VOICE_MAX_SECONDS * 1000);
+  renderVoiceButton();
+  updateStatusLine();
+}
+
+function toggleVoice() {
+  const voice = state.voice;
+  if (voice.status === 'recording') {
+    stopVoiceRecording();
+    return;
+  }
+  if (voice.status === 'requesting' || voice.status === 'transcribing') {
+    cancelVoice();
+    return;
+  }
+  if (state.running) return;
+  if (!voice.checked) return;
+  if (!voice.supported) {
+    toast('Microphone recording is not supported in this window.');
+    return;
+  }
+  if (!voice.available) {
+    toast(`Voice input is unavailable${voice.error ? `: ${voice.error}` : '.'}`);
+    return;
+  }
+  startVoiceRecording();
+}
+
+async function loadVoiceStatus() {
+  const voice = state.voice;
+  voice.supported = Boolean(navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined');
+  try {
+    const response = await fetch('/api/voice/status', { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data?.error || `Voice status failed (HTTP ${response.status}).`);
+    voice.available = Boolean(data.available);
+    voice.ready = Boolean(data.ready);
+    voice.model = data.model || '';
+    voice.error = data.error || null;
+  } catch (error) {
+    voice.available = false;
+    voice.error = error?.message || 'Could not reach the voice service.';
+  }
+  voice.checked = true;
+  renderVoiceButton();
+  if (!voice.available) console.warn('[yantra] voice input unavailable:', voice.error || 'unknown error');
 }
 
 /* ---------- Composer & status ---------- */
@@ -1540,6 +2273,12 @@ function updateComposerState() {
 
 function updateStatusLine() {
   if (!els.statusLine) return;
+  if (state.voice.status !== 'idle') {
+    const text = voiceStatusText();
+    els.statusLine.textContent = text;
+    els.statusLine.title = text;
+    return;
+  }
   const model = getSelectedModel();
   if (state.running) {
     const elapsed = (Date.now() - state.runStartedAt) / 1000;
@@ -1569,10 +2308,12 @@ function updateStatusLine() {
 
 function newChat() {
   if (state.running) return;
+  if (state.voice.status !== 'idle') cancelVoice();
   if (!state.messages.length) {
     els.prompt.focus();
     return;
   }
+  if (!els.pdfModal.hidden) closePdfPreview();
   state.messages = [];
   saveChat();
   renderMessages();
@@ -1583,7 +2324,7 @@ function newChat() {
 /* ---------- Wire up ---------- */
 
 function initDesktopChrome() {
-  const desktop = window.abhiDesktop;
+  const desktop = window.yantraDesktop;
   if (!desktop?.isDesktop) {
     els.windowControls.hidden = true;
     return;
@@ -1654,8 +2395,29 @@ function bindEvents() {
   els.workspaceModal.addEventListener('click', (event) => {
     if (event.target.closest('[data-close-modal]')) closeWorkspaceModal();
   });
+  els.pdfModal.addEventListener('click', (event) => {
+    if (event.target.closest('[data-close-pdf]')) closePdfPreview();
+  });
+  els.pdfDownloadBtn.addEventListener('click', () => {
+    const current = currentPreviewPdf();
+    if (current && !current.pdf.saved && !current.pdf.discarded) {
+      downloadPdf(current.msg, current.pdf, els.pdfDownloadBtn);
+    }
+  });
+  els.pdfDiscardBtn.addEventListener('click', () => {
+    const current = currentPreviewPdf();
+    if (current && !current.pdf.saved && !current.pdf.discarded) {
+      discardPdf(current.msg, current.pdf, els.pdfDiscardBtn);
+    }
+  });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !els.workspaceModal.hidden) closeWorkspaceModal();
+    if (event.key !== 'Escape') return;
+    if (state.voice.status !== 'idle') {
+      cancelVoice();
+      return;
+    }
+    if (!els.pdfModal.hidden) closePdfPreview();
+    else if (!els.workspaceModal.hidden) closeWorkspaceModal();
   });
 
   els.fileSearch.addEventListener('input', () => {
@@ -1712,6 +2474,10 @@ function bindEvents() {
     if (!msg) return;
     if (button.dataset.action === 'undo') undoMessage(msg, button);
     else if (button.dataset.action === 'apply') applyMessage(msg, button);
+    else if (button.dataset.action === 'view-pdf') openPdfPreview(msg, findPdf(msg, button.dataset.pdfId));
+    else if (button.dataset.action === 'review-pdf') sendMessage(button.dataset.pdfId);
+    else if (button.dataset.action === 'download-pdf') downloadPdf(msg, findPdf(msg, button.dataset.pdfId), button);
+    else if (button.dataset.action === 'discard-pdf') discardPdf(msg, findPdf(msg, button.dataset.pdfId), button);
   });
 
   els.chatScroll.addEventListener('scroll', () => {
@@ -1735,14 +2501,18 @@ function bindEvents() {
     if (state.running) stopRun();
     else sendMessage();
   });
+
+  els.voiceBtn.addEventListener('click', toggleVoice);
 }
 
 function cacheEls() {
   const ids = [
     'app', 'workspaceBtn', 'workspaceLabel', 'connStatus', 'connText', 'refreshModelsBtn', 'newChatBtn',
     'modelList', 'effortControl', 'effortHint', 'fileSearch', 'clearFilesBtn', 'fileTree', 'fileSelectionCount',
-    'chatScroll', 'welcome', 'messages', 'selectedChips', 'prompt', 'sendBtn', 'sendLabel', 'sendIcon', 'statusLine',
+    'chatScroll', 'welcome', 'messages', 'selectedChips', 'prompt', 'voiceBtn', 'voiceIcon', 'sendBtn', 'sendLabel',
+    'sendIcon', 'statusLine',
     'workspaceModal', 'wsPathInput', 'wsBrowseBtn', 'wsOpenBtn', 'wsError', 'wsRecent', 'wsRecentWrap',
+    'pdfModal', 'pdfModalTitle', 'pdfFrame', 'pdfModalNote', 'pdfOpenLink', 'pdfDownloadBtn', 'pdfDiscardBtn',
     'toast', 'windowControls', 'winMinBtn', 'winMaxBtn', 'winCloseBtn',
   ];
   for (const id of ids) els[id] = document.getElementById(id);
@@ -1754,12 +2524,14 @@ function init() {
   renderEffort();
   renderChips();
   updateComposerState();
+  renderVoiceButton();
   updateWorkspaceLabel();
   updateConnStatus();
   updateStatusLine();
   autoGrowPrompt();
   loadModels();
   loadWorkspace();
+  loadVoiceStatus();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
