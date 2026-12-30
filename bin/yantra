@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Yantra desktop launcher — starts the Electron app with no terminal window.
+# Yantra desktop launcher — builds the Rust binary if needed and starts the
+# native GTK4/WebKitGTK desktop window detached from any terminal.
 set -euo pipefail
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -9,7 +10,6 @@ while [ -L "$SOURCE" ]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
-ELECTRON="$DIR/node_modules/electron/dist/electron"
 
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/yantra"
 mkdir -p "$LOG_DIR"
@@ -28,18 +28,29 @@ fail() {
   exit 1
 }
 
-if [ ! -x "$ELECTRON" ]; then
-  if [ -d "$DIR/node_modules/electron" ] && [ -f "$DIR/node_modules/electron/install.js" ] && command -v node >/dev/null 2>&1; then
-    (cd "$DIR" && node node_modules/electron/install.js) >>"$LOG_FILE" 2>&1 || fail "The desktop runtime is not installed. Run 'npm install' in $DIR and try again."
-  else
-    fail "The desktop runtime is not installed. Run 'npm install' in $DIR and try again."
+BIN="${YANTRA_BIN:-}"
+if [ -n "$BIN" ]; then
+  [ -x "$BIN" ] || fail "YANTRA_BIN is not executable: $BIN"
+elif [ -x "$DIR/target/release/yantra" ]; then
+  BIN="$DIR/target/release/yantra"
+elif [ -x "$DIR/target/debug/yantra" ]; then
+  BIN="$DIR/target/debug/yantra"
+else
+  CARGO_BIN="${CARGO:-}"
+  if [ -z "$CARGO_BIN" ]; then
+    if command -v cargo >/dev/null 2>&1; then
+      CARGO_BIN="$(command -v cargo)"
+    elif [ -x "$HOME/.cargo/bin/cargo" ]; then
+      CARGO_BIN="$HOME/.cargo/bin/cargo"
+    else
+      fail "Rust/Cargo is not installed. Install Rust and the GTK4/WebKitGTK 6 build dependencies, then try again."
+    fi
   fi
+  (cd "$DIR" && "$CARGO_BIN" build --release) >>"$LOG_FILE" 2>&1 \
+    || fail "Could not build Yantra. See $LOG_FILE for details."
+  BIN="$DIR/target/release/yantra"
 fi
 
-if [ ! -x "$ELECTRON" ]; then
-  fail "The desktop runtime is missing. Run 'npm install' in $DIR and try again."
-fi
-
-# Detach from any launching terminal; Electron keeps its own single-instance lock.
-nohup "$ELECTRON" "$DIR" "$@" >>"$LOG_FILE" 2>&1 &
+# Detach from any launching terminal; GtkApplication handles single-instance activation.
+nohup "$BIN" --desktop "$@" >>"$LOG_FILE" 2>&1 </dev/null &
 disown 2>/dev/null || true

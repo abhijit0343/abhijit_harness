@@ -3,6 +3,18 @@ const PROMPT_LIMIT = 20000;
 const VOICE_MAX_SECONDS = 120;
 const MODEL_KEY = 'abhi.model';
 const EFFORT_KEY = 'abhi.effort';
+const WEB_KEY = 'abhi.web';
+const TERMINAL_KEY = 'abhi.terminal';
+const VOICE_PARSE_KEY = 'abhi.voiceParse';
+const CONTEXT_KEY = 'abhi.context';
+const CONTEXT_VALUES = new Set(['auto', '8192', '16384', '32768', '65536', '131072']);
+
+function flagEnabled(key, fallback = true) {
+  const raw = storageGet(key);
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  return fallback;
+}
 
 const EFFORT_INFO = {
   low: { label: 'Low', hint: 'Fast and direct — no thinking, fewer tool steps.' },
@@ -50,6 +62,10 @@ const state = {
   explicit: false,
   selectedModel: storageGet(MODEL_KEY),
   effort: EFFORT_INFO[storageGet(EFFORT_KEY)] ? storageGet(EFFORT_KEY) : 'medium',
+  context: CONTEXT_VALUES.has(storageGet(CONTEXT_KEY)) ? storageGet(CONTEXT_KEY) : 'auto',
+  webEnabled: flagEnabled(WEB_KEY, true),
+  terminalEnabled: flagEnabled(TERMINAL_KEY, true),
+  voiceParseEnabled: flagEnabled(VOICE_PARSE_KEY, true),
   messages: [],
   running: false,
   runStartedAt: 0,
@@ -59,6 +75,9 @@ const state = {
   paintFrame: null,
   pickerWaiting: false,
   modalBusy: false,
+  pulling: false,
+  pullAbort: null,
+  searchTimer: null,
   previewPdf: null,
   stick: true,
   lastPaintMs: 0,
@@ -142,6 +161,18 @@ function formatDuration(seconds) {
   const s = Math.max(0, Math.floor(seconds));
   if (s < 60) return `${s}s`;
   return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+}
+
+function formatUsage(usage) {
+  if (!usage || typeof usage !== 'object') return '';
+  const bits = [];
+  const prompt = Number(usage.promptTokens);
+  const output = Number(usage.outputTokens);
+  if (Number.isFinite(prompt) && prompt > 0) bits.push(`${prompt.toLocaleString('en-US')} in`);
+  if (Number.isFinite(output) && output > 0) bits.push(`${output.toLocaleString('en-US')} out`);
+  const ms = Number(usage.totalDurationMs);
+  if (Number.isFinite(ms) && ms > 0) bits.push(ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
+  return bits.join(' · ');
 }
 
 function escapeHtml(value) {
@@ -356,8 +387,39 @@ function modelMeta(model) {
     .join(' · ');
 }
 
+function formatContext(tokens) {
+  const value = Number(tokens) || 0;
+  if (value <= 0) return '';
+  if (value >= 1024 && value % 1024 === 0) return `${value / 1024}K`;
+  return value.toLocaleString('en-US');
+}
+
+function renderContext() {
+  if (!els.contextSelect) return;
+  const model = getSelectedModel();
+  els.contextSelect.value = state.context;
+  const cloud = Boolean(model?.cloud);
+  els.contextSelect.disabled = state.running || cloud;
+  const max = Number(model?.contextLength) || 0;
+  const selected = state.context === 'auto' ? null : Number(state.context);
+  if (!model) {
+    els.contextHint.textContent = 'Choose a model to set its context window.';
+  } else if (cloud) {
+    els.contextHint.textContent = 'Cloud models use their hosted context window.';
+  } else if (selected && max) {
+    els.contextHint.textContent = `Model supports up to ${formatContext(max)} tokens; request ${formatContext(Math.min(selected, max))}. Uses more RAM when larger.`;
+  } else if (selected) {
+    els.contextHint.textContent = `Requesting ${formatContext(selected)} tokens when the model allows it.`;
+  } else if (max) {
+    els.contextHint.textContent = `Auto uses up to ${formatContext(max)} tokens. Larger values use more RAM/VRAM.`;
+  } else {
+    els.contextHint.textContent = 'Auto sizes to the model; larger values use more RAM/VRAM.';
+  }
+}
+
 function renderModels() {
   if (!els.modelList) return;
+  renderContext();
   els.modelList.replaceChildren();
 
   if (state.modelsError) {
@@ -499,6 +561,11 @@ function restoreSelectedFiles() {
   }
 }
 
+function updateExportButton() {
+  if (!els.exportChatBtn) return;
+  els.exportChatBtn.disabled = state.running || state.messages.length === 0;
+}
+
 function saveChat() {
   const wsPath = currentWorkspacePath();
   if (!wsPath) return;
@@ -549,6 +616,8 @@ function saveChat() {
       undone: Boolean(message.undone),
       model: message.model || null,
       effort: message.effort || null,
+      usage: message.usage || null,
+      durationMs: typeof message.durationMs === 'number' ? message.durationMs : null,
       streaming: false,
     };
   });
@@ -611,6 +680,8 @@ function loadStoredChat(wsPath) {
       undone: Boolean(raw.undone),
       model: typeof raw.model === 'string' ? raw.model : null,
       effort: typeof raw.effort === 'string' ? raw.effort : null,
+      usage: raw.usage && typeof raw.usage === 'object' ? raw.usage : null,
+      durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : null,
     });
   }
   return out;
@@ -1030,8 +1101,20 @@ function toolLabel(name) {
   if (name === 'read_file') return 'Read';
   if (name === 'replace_in_file') return 'Edit';
   if (name === 'write_file') return 'Write';
+  if (name === 'list_directory') return 'List';
+  if (name === 'create_directory') return 'Folder';
+  if (name === 'delete_file') return 'Delete';
+  if (name === 'move_file') return 'Move';
   if (name === 'create_pdf') return 'PDF';
+  if (name === 'web_search') return 'Search';
+  if (name === 'web_fetch') return 'Fetch';
+  if (name === 'run_command') return 'Terminal';
   return 'Tool';
+}
+
+function compactCommand(command) {
+  const flat = String(command || '').replace(/\s+/g, ' ').trim();
+  return flat.length > 120 ? `${flat.slice(0, 117)}…` : flat;
 }
 
 function createToolRow(tool) {
@@ -1248,6 +1331,14 @@ function paintAssistant(root, msg) {
   ui.stopped.hidden = !msg.stopped || Boolean(error);
   paintPdfs(ui, msg);
   paintActions(ui.actions, msg);
+
+  const usageText = formatUsage(msg.usage);
+  const usageSig = `${usageText}|${msg.durationMs || ''}`;
+  if (ui.usageSig !== usageSig) {
+    ui.usageSig = usageSig;
+    ui.usage.textContent = usageText;
+  }
+  ui.usage.hidden = !usageText;
 }
 
 function createMessageEl(msg) {
@@ -1270,6 +1361,12 @@ function createMessageEl(msg) {
     tag.title = `${msg.model}${msg.effort ? ` · ${capitalize(msg.effort)} effort` : ''}`;
     head.append(tag);
   }
+  const copy = el('button', 'copy-btn', 'Copy');
+  copy.type = 'button';
+  copy.dataset.action = 'copy';
+  copy.title = 'Copy reply';
+  copy.setAttribute('aria-label', 'Copy reply');
+  head.append(copy);
 
   const thinking = document.createElement('details');
   thinking.className = 'thinking';
@@ -1291,8 +1388,10 @@ function createMessageEl(msg) {
   pdfs.hidden = true;
   const actions = el('div', 'msg-actions');
   actions.hidden = true;
+  const usage = el('div', 'msg-usage');
+  usage.hidden = true;
 
-  root.append(head, thinking, tools, body, warnings, error, stopped, pdfs, actions);
+  root.append(head, thinking, tools, body, warnings, error, stopped, pdfs, actions, usage);
   root._ui = {
     thinking,
     thinkingSummary: summary,
@@ -1308,6 +1407,8 @@ function createMessageEl(msg) {
     pdfs,
     pdfsSig: null,
     actions,
+    usage,
+    usageSig: null,
   };
   paintAssistant(root, msg);
   return root;
@@ -1318,6 +1419,7 @@ function renderMessages() {
   els.messages.replaceChildren();
   for (const msg of state.messages) els.messages.append(createMessageEl(msg));
   els.welcome.hidden = state.messages.length > 0;
+  updateExportButton();
   scrollToBottom(true);
 }
 
@@ -1383,11 +1485,23 @@ function processStreamEvent(event, msg) {
       break;
     case 'tool_start': {
       const args = event.args && typeof event.args === 'object' ? event.args : {};
+      const toolPath =
+        typeof args.path === 'string'
+          ? args.path
+          : typeof args.source === 'string'
+            ? args.source
+            : typeof args.url === 'string'
+              ? args.url
+              : typeof args.query === 'string'
+                ? `“${args.query}”`
+                : typeof args.command === 'string'
+                  ? compactCommand(args.command)
+                  : '';
       msg.tools.push({
         id: event.id || newId(),
         name: event.name || 'tool',
         label: toolLabel(event.name),
-        path: typeof args.path === 'string' ? args.path : '',
+        path: toolPath,
         status: 'running',
         summary: '',
         error: null,
@@ -1469,6 +1583,8 @@ function setRunning(running) {
   els.workspaceBtn.disabled = running;
   els.refreshModelsBtn.disabled = running;
   els.newChatBtn.disabled = running;
+  if (els.exportChatBtn) els.exportChatBtn.disabled = running || state.messages.length === 0;
+  if (els.pullModelBtn) els.pullModelBtn.disabled = running;
   clearInterval(state.runTimer);
   state.runTimer = null;
   if (running) {
@@ -1476,6 +1592,7 @@ function setRunning(running) {
   }
   renderModels();
   renderEffort();
+  renderContext();
   renderChips();
   renderVoiceButton();
   updateComposerState();
@@ -1529,6 +1646,7 @@ async function sendMessage(reviewId) {
     effort,
   };
   state.messages.push(userMessage, assistantMessage);
+  updateExportButton();
   els.welcome.hidden = true;
   els.messages.append(createMessageEl(userMessage));
   const assistantEl = createMessageEl(assistantMessage);
@@ -1545,7 +1663,17 @@ async function sendMessage(reviewId) {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: model.name, effort, files, prompt, history, pdfId }),
+      body: JSON.stringify({
+        model: model.name,
+        effort,
+        files,
+        prompt,
+        history,
+        pdfId,
+        web: state.webEnabled,
+        terminal: state.terminalEnabled,
+        numCtx: state.context === 'auto' ? null : Number(state.context),
+      }),
       signal: state.abortController.signal,
     });
     if (!response.ok) {
@@ -1613,6 +1741,17 @@ async function sendMessage(reviewId) {
     scrollToBottom();
     setRunning(false);
     updateModalAvailability();
+    const touchedWorkspace =
+      (Array.isArray(assistantMessage.changed) && assistantMessage.changed.length > 0) ||
+      (Array.isArray(assistantMessage.tools) &&
+        assistantMessage.tools.some(
+          (tool) =>
+            tool.status === 'done' &&
+            ['write_file', 'replace_in_file', 'list_directory', 'create_directory', 'delete_file', 'move_file', 'run_command'].includes(
+              tool.name,
+            ),
+        ));
+    if (touchedWorkspace) await refreshWorkspaceTree();
     saveChat();
     updateComposerState();
     if (!state.running) els.prompt.focus();
@@ -1845,9 +1984,9 @@ function voiceStatusText() {
     return `Listening… ${formatDuration(elapsed)} · click the mic to stop`;
   }
   if (voice.status === 'transcribing') {
-    return voice.ready
-      ? 'Transcribing voice…'
-      : 'Transcribing voice… preparing the speech model (first use only)';
+    if (!voice.ready) return 'Transcribing voice… preparing the speech model (first use only)';
+    const parser = state.voiceParseEnabled && getSelectedModel();
+    return parser ? 'Transcribing and cleaning up voice…' : 'Transcribing voice…';
   }
   return '';
 }
@@ -2045,7 +2184,14 @@ async function finishVoiceRecording() {
   try {
     const wav = await blobToWav16k(blob);
     if (controller.signal.aborted || voice.status !== 'transcribing') return;
-    const response = await fetch('/api/voice/transcribe', {
+    const parserModel = state.voiceParseEnabled ? getSelectedModel() : null;
+    const params = new URLSearchParams();
+    if (parserModel) {
+      params.set('parse', '1');
+      params.set('model', parserModel.name);
+    }
+    const query = params.toString();
+    const response = await fetch(`/api/voice/transcribe${query ? `?${query}` : ''}`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wav,
@@ -2065,6 +2211,9 @@ async function finishVoiceRecording() {
     if (!text) {
       toast("Didn't catch any speech — try speaking a little closer to the mic.");
       return;
+    }
+    if (parserModel && data.parseError) {
+      toast(`Voice parser failed (${data.parseError}) — inserted the raw transcript.`);
     }
     insertTranscript(text);
   } catch (error) {
@@ -2294,6 +2443,8 @@ function updateStatusLine() {
     bits.push(model.name);
     bits.push(`${capitalize(state.effort)} effort`);
     bits.push(model.capabilities?.includes('tools') ? 'can edit files' : 'chat only');
+    if (state.webEnabled && model.capabilities?.includes('tools')) bits.push('web search');
+    if (state.terminalEnabled && model.capabilities?.includes('tools')) bits.push('terminal');
     if (state.selectedFiles.size) bits.push(`${state.selectedFiles.size} file${state.selectedFiles.size === 1 ? '' : 's'}`);
   } else if (state.modelsError) {
     bits.push('Ollama is offline');
@@ -2319,6 +2470,216 @@ function newChat() {
   renderMessages();
   updateComposerState();
   els.prompt.focus();
+}
+
+function exportChat() {
+  if (!state.messages.length) return;
+  const workspacePath = currentWorkspacePath();
+  const lines = ['# Yantra chat', ''];
+  if (workspacePath) lines.push(`Workspace: \`${workspacePath}\``, '');
+  lines.push(`Exported: ${new Date().toISOString()}`, '');
+  for (const message of state.messages) {
+    if (message.role === 'user') {
+      lines.push('## You', '', message.content || '', '');
+      continue;
+    }
+    const meta = [message.model, message.effort ? `${capitalize(message.effort)} effort` : ''].filter(Boolean).join(', ');
+    lines.push(`## Yantra${meta ? ` (${meta})` : ''}`, '');
+    if (Array.isArray(message.tools) && message.tools.length) {
+      const toolLines = message.tools
+        .map((tool) => `- ${tool.name}${tool.path ? ` \`${tool.path}\`` : ''}${tool.status === 'error' ? ' (failed)' : ''}`)
+        .join('\n');
+      lines.push('<details><summary>Tools</summary>', '', toolLines, '', '</details>', '');
+    }
+    const content = typeof message.content === 'string' ? message.content.trim() : '';
+    lines.push(content || (message.error ? `Error: ${message.error}` : message.stopped ? 'Stopped.' : '(no reply)'), '');
+    if (Array.isArray(message.changed) && message.changed.length) {
+      lines.push('Changed files:', ...message.changed.map((item) => `- \`${item}\``), '');
+    }
+  }
+  const markdown = lines.join('\n');
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 13);
+  link.href = url;
+  link.download = `yantra-chat-${stamp}.md`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyMessageText(msg, button) {
+  const text = typeof msg.content === 'string' ? msg.content.trim() : '';
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied';
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    button.textContent = ok ? 'Copied' : 'Copy failed';
+  }
+  setTimeout(() => {
+    if (button.isConnected) button.textContent = 'Copy';
+  }, 1400);
+}
+
+function openPullModal() {
+  if (state.running) return;
+  els.pullModal.hidden = false;
+  els.pullError.hidden = true;
+  els.pullError.textContent = '';
+  els.pullProgress.hidden = true;
+  els.pullModelInput.value = '';
+  els.pullModelInput.disabled = false;
+  els.pullSubmitBtn.disabled = false;
+  els.pullSubmitBtn.textContent = 'Pull';
+  setTimeout(() => els.pullModelInput.focus(), 0);
+}
+
+function closePullModal() {
+  if (state.pulling) {
+    state.pullAbort?.abort();
+    state.pulling = false;
+    state.pullAbort = null;
+  }
+  if (!els.pullModal) return;
+  els.pullModal.hidden = true;
+}
+
+function setPullError(message) {
+  if (!els.pullError) return;
+  els.pullError.textContent = message || '';
+  els.pullError.hidden = !message;
+}
+
+async function submitPull() {
+  if (state.pulling || state.running) return;
+  const model = els.pullModelInput.value.trim();
+  if (!model) {
+    setPullError('Enter a model name to pull.');
+    els.pullModelInput.focus();
+    return;
+  }
+  if (/\s/.test(model)) {
+    setPullError('Model names cannot contain spaces.');
+    els.pullModelInput.focus();
+    return;
+  }
+  setPullError('');
+  state.pulling = true;
+  state.pullAbort = new AbortController();
+  els.pullModelInput.disabled = true;
+  els.pullSubmitBtn.disabled = true;
+  els.pullSubmitBtn.textContent = 'Pulling…';
+  els.pullProgress.hidden = false;
+  els.pullProgressBar.classList.add('indeterminate');
+  els.pullProgressBar.style.width = '';
+  els.pullStatus.textContent = `Starting pull for ${model}…`;
+
+  let finished = false;
+  try {
+    const response = await fetch('/api/models/pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+      signal: state.pullAbort.signal,
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `Pull failed (HTTP ${response.status}).`);
+    }
+    if (!response.body) throw new Error('The browser did not receive a pull stream.');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const handle = (line) => {
+      if (!line) return;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (event.type === 'error') throw new Error(event.message || 'Ollama could not pull that model.');
+      if (event.type === 'done') {
+        finished = true;
+        return;
+      }
+      if (event.type !== 'progress') return;
+      const status = event.status || 'Pulling';
+      const completed = Number(event.completed) || 0;
+      const total = Number(event.total) || 0;
+      if (total > 0) {
+        const percent = Math.max(0, Math.min(100, Math.round((completed / total) * 100)));
+        els.pullProgressBar.classList.remove('indeterminate');
+        els.pullProgressBar.style.width = `${percent}%`;
+        els.pullStatus.textContent = `${status} · ${formatBytes(completed)} / ${formatBytes(total)} (${percent}%)`;
+      } else {
+        els.pullProgressBar.classList.add('indeterminate');
+        els.pullProgressBar.style.width = '';
+        els.pullStatus.textContent = status;
+      }
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        handle(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handle(buffer.trim());
+    if (!finished) throw new Error('The pull ended unexpectedly.');
+    await loadModels({ refresh: true });
+    if (state.models.some((item) => item.name === model)) {
+      state.selectedModel = model;
+      storageSet(MODEL_KEY, model);
+      renderModels();
+      updateComposerState();
+      updateStatusLine();
+    }
+    state.pulling = false;
+    state.pullAbort = null;
+    closePullModal();
+    toast(`Pulled ${model}.`);
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      toast('Model pull cancelled.');
+    } else {
+      setPullError(error?.message || 'Could not pull that model.');
+      els.pullProgress.hidden = true;
+    }
+  } finally {
+    state.pulling = false;
+    state.pullAbort = null;
+    if (els.pullModal && !els.pullModal.hidden) {
+      els.pullModelInput.disabled = false;
+      els.pullSubmitBtn.disabled = false;
+      els.pullSubmitBtn.textContent = 'Pull';
+    } else {
+      els.pullModelInput.disabled = false;
+      els.pullSubmitBtn.disabled = false;
+      els.pullSubmitBtn.textContent = 'Pull';
+    }
+  }
 }
 
 /* ---------- Wire up ---------- */
@@ -2383,6 +2744,13 @@ function bindEvents() {
     updateStatusLine();
   });
 
+  els.contextSelect.addEventListener('change', () => {
+    if (state.running) return;
+    state.context = CONTEXT_VALUES.has(els.contextSelect.value) ? els.contextSelect.value : 'auto';
+    storageSet(CONTEXT_KEY, state.context);
+    renderContext();
+  });
+
   els.workspaceBtn.addEventListener('click', openWorkspaceModal);
   els.wsOpenBtn.addEventListener('click', () => submitWorkspacePath());
   els.wsBrowseBtn.addEventListener('click', browseWorkspace);
@@ -2417,6 +2785,7 @@ function bindEvents() {
       return;
     }
     if (!els.pdfModal.hidden) closePdfPreview();
+    else if (!els.pullModal.hidden) closePullModal();
     else if (!els.workspaceModal.hidden) closeWorkspaceModal();
   });
 
@@ -2474,6 +2843,7 @@ function bindEvents() {
     if (!msg) return;
     if (button.dataset.action === 'undo') undoMessage(msg, button);
     else if (button.dataset.action === 'apply') applyMessage(msg, button);
+    else if (button.dataset.action === 'copy') copyMessageText(msg, button);
     else if (button.dataset.action === 'view-pdf') openPdfPreview(msg, findPdf(msg, button.dataset.pdfId));
     else if (button.dataset.action === 'review-pdf') sendMessage(button.dataset.pdfId);
     else if (button.dataset.action === 'download-pdf') downloadPdf(msg, findPdf(msg, button.dataset.pdfId), button);
@@ -2485,6 +2855,32 @@ function bindEvents() {
   });
 
   els.newChatBtn.addEventListener('click', newChat);
+  els.exportChatBtn.addEventListener('click', exportChat);
+  els.welcome.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-prompt]');
+    if (!button || state.running) return;
+    els.prompt.value = button.dataset.prompt || '';
+    autoGrowPrompt();
+    updateComposerState();
+    els.prompt.focus();
+  });
+
+  els.pullModelBtn.addEventListener('click', openPullModal);
+  els.pullModal.addEventListener('click', (event) => {
+    if (event.target.closest('[data-close-pull]')) closePullModal();
+    const example = event.target.closest('button[data-model]');
+    if (example) {
+      els.pullModelInput.value = example.dataset.model || '';
+      els.pullModelInput.focus();
+    }
+  });
+  els.pullSubmitBtn.addEventListener('click', submitPull);
+  els.pullModelInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      submitPull();
+    }
+  });
 
   els.prompt.addEventListener('input', () => {
     autoGrowPrompt();
@@ -2503,16 +2899,33 @@ function bindEvents() {
   });
 
   els.voiceBtn.addEventListener('click', toggleVoice);
+
+  els.terminalToggle.addEventListener('change', () => {
+    state.terminalEnabled = els.terminalToggle.checked;
+    storageSet(TERMINAL_KEY, state.terminalEnabled ? '1' : '0');
+    updateStatusLine();
+  });
+  els.webToggle.addEventListener('change', () => {
+    state.webEnabled = els.webToggle.checked;
+    storageSet(WEB_KEY, state.webEnabled ? '1' : '0');
+    updateStatusLine();
+  });
+  els.voiceParseToggle.addEventListener('change', () => {
+    state.voiceParseEnabled = els.voiceParseToggle.checked;
+    storageSet(VOICE_PARSE_KEY, state.voiceParseEnabled ? '1' : '0');
+    updateStatusLine();
+  });
 }
 
 function cacheEls() {
   const ids = [
-    'app', 'workspaceBtn', 'workspaceLabel', 'connStatus', 'connText', 'refreshModelsBtn', 'newChatBtn',
-    'modelList', 'effortControl', 'effortHint', 'fileSearch', 'clearFilesBtn', 'fileTree', 'fileSelectionCount',
+    'app', 'workspaceBtn', 'workspaceLabel', 'connStatus', 'connText', 'refreshModelsBtn', 'pullModelBtn', 'exportChatBtn', 'newChatBtn',
+    'modelList', 'effortControl', 'effortHint', 'contextSelect', 'contextHint', 'terminalToggle', 'webToggle', 'voiceParseToggle', 'fileSearch', 'clearFilesBtn', 'fileTree', 'fileSelectionCount',
     'chatScroll', 'welcome', 'messages', 'selectedChips', 'prompt', 'voiceBtn', 'voiceIcon', 'sendBtn', 'sendLabel',
     'sendIcon', 'statusLine',
     'workspaceModal', 'wsPathInput', 'wsBrowseBtn', 'wsOpenBtn', 'wsError', 'wsRecent', 'wsRecentWrap',
     'pdfModal', 'pdfModalTitle', 'pdfFrame', 'pdfModalNote', 'pdfOpenLink', 'pdfDownloadBtn', 'pdfDiscardBtn',
+    'pullModal', 'pullModelInput', 'pullSubmitBtn', 'pullProgress', 'pullProgressBar', 'pullStatus', 'pullError', 'pullCancelBtn',
     'toast', 'windowControls', 'winMinBtn', 'winMaxBtn', 'winCloseBtn',
   ];
   for (const id of ids) els[id] = document.getElementById(id);
@@ -2521,9 +2934,14 @@ function cacheEls() {
 function init() {
   cacheEls();
   bindEvents();
+  els.terminalToggle.checked = state.terminalEnabled;
+  els.webToggle.checked = state.webEnabled;
+  els.voiceParseToggle.checked = state.voiceParseEnabled;
   renderEffort();
+  renderContext();
   renderChips();
   updateComposerState();
+  updateExportButton();
   renderVoiceButton();
   updateWorkspaceLabel();
   updateConnStatus();

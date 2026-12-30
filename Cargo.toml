@@ -1,0 +1,52 @@
+[package]
+name = "yantra"
+version = "1.0.0"
+edition = "2021"
+description = "Yantra — a local Ollama desktop harness written entirely in Rust."
+license = "MIT"
+default-run = "yantra"
+
+[lib]
+name = "yantra"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yantra"
+path = "src/main.rs"
+
+[features]
+default = ["desktop", "voice"]
+desktop = ["dep:gtk4", "dep:webkit6"]
+voice = ["dep:whisper-rs"]
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+fancy-regex = "0.14"
+futures-util = "0.3"
+gtk4 = { version = "0.11", optional = true, features = ["v4_18"] }
+libc = "0.2"
+percent-encoding = "2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webkit6 = { version = "0.6", optional = true }
+whisper-rs = { version = "0.16", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = true
+lto = "thin"

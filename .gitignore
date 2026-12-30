@@ -1,23 +1,10 @@
-# Dependencies
-node_modules/
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
 
 # Logs
 *.log
-npm-debug.log*
-
-# Packaging output
-dist/
-out/
-release/
-*.AppImage
-*.deb
-*.rpm
-*.dmg
-*.exe
-
-# Test / coverage output
-coverage/
-.nyc_output/
 
 # Local environment
 .env

@@ -1,0 +1,14 @@
+pub mod agent;
+pub mod app;
+pub mod config;
+#[cfg(feature = "desktop")]
+pub mod desktop;
+pub mod error;
+pub mod ollama;
+pub mod pdf;
+pub mod pdfs;
+pub mod terminal;
+pub mod voice;
+pub mod voice_parse;
+pub mod web;
+pub mod workspace;

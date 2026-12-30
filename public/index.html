@@ -27,6 +27,7 @@
           <span class="conn-dot" aria-hidden="true"></span>
           <span id="connText">Connecting…</span>
         </div>
+        <button id="exportChatBtn" class="ghost-btn topbar-btn" type="button" title="Download this chat as Markdown" disabled>Export</button>
         <button id="newChatBtn" class="ghost-btn topbar-btn" type="button" title="Start a new chat">New chat</button>
       </div>
 
@@ -48,9 +49,14 @@
         <section class="models-section">
           <div class="section-head">
             <span class="section-title">Models</span>
-            <button id="refreshModelsBtn" class="icon-btn" type="button" title="Refresh models" aria-label="Refresh models">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></svg>
-            </button>
+            <div class="section-actions">
+              <button id="pullModelBtn" class="icon-btn" type="button" title="Pull a model" aria-label="Pull model">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <button id="refreshModelsBtn" class="icon-btn" type="button" title="Refresh models" aria-label="Refresh models">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></svg>
+              </button>
+            </div>
           </div>
           <div id="modelList" class="model-list" role="listbox" aria-label="Ollama models"></div>
         </section>
@@ -65,6 +71,48 @@
             <button type="button" data-effort="high">High</button>
           </div>
           <p id="effortHint" class="effort-hint"></p>
+        </section>
+
+        <section class="context-section">
+          <div class="section-head">
+            <span class="section-title">Context</span>
+          </div>
+          <select id="contextSelect" class="context-select" aria-label="Context window">
+            <option value="auto">Auto</option>
+            <option value="8192">8K tokens</option>
+            <option value="16384">16K tokens</option>
+            <option value="32768">32K tokens</option>
+            <option value="65536">64K tokens</option>
+            <option value="131072">128K tokens</option>
+          </select>
+          <p id="contextHint" class="effort-hint"></p>
+        </section>
+
+        <section class="options-section">
+          <div class="section-head">
+            <span class="section-title">Options</span>
+          </div>
+          <label class="option-row" for="terminalToggle" title="Let tool-capable models run shell commands in the open folder">
+            <span class="option-text">
+              <span class="option-name">Terminal</span>
+              <span class="option-hint">Run shell commands in the folder</span>
+            </span>
+            <input id="terminalToggle" class="switch" type="checkbox" aria-label="Enable terminal">
+          </label>
+          <label class="option-row" for="webToggle" title="Let tool-capable models search the web and read pages">
+            <span class="option-text">
+              <span class="option-name">Web search</span>
+              <span class="option-hint">Search and read web pages</span>
+            </span>
+            <input id="webToggle" class="switch" type="checkbox" aria-label="Enable web search">
+          </label>
+          <label class="option-row" for="voiceParseToggle" title="Clean up dictation with the selected Ollama model">
+            <span class="option-text">
+              <span class="option-name">Voice parser</span>
+              <span class="option-hint">Clean dictation with the model</span>
+            </span>
+            <input id="voiceParseToggle" class="switch" type="checkbox" aria-label="Enable voice parser">
+          </label>
         </section>
       </aside>
 
@@ -93,6 +141,12 @@
               <span><b>1</b> Model &amp; effort</span>
               <span><b>2</b> Select files</span>
               <span><b>3</b> Run</span>
+            </div>
+            <div class="welcome-actions" aria-label="Starter prompts">
+              <button type="button" class="quick-prompt" data-prompt="Explain this project and the main files in it.">Explain this project</button>
+              <button type="button" class="quick-prompt" data-prompt="Review the files I select for correctness, clarity, and potential bugs.">Review my files</button>
+              <button type="button" class="quick-prompt" data-prompt="Find likely bugs and edge cases in this project, then suggest fixes.">Find bugs</button>
+              <button type="button" class="quick-prompt" data-prompt="Write focused tests for this project and run them if possible.">Write tests</button>
             </div>
           </div>
           <div id="messages" class="messages" aria-live="polite"></div>
@@ -141,6 +195,40 @@
       <div class="modal-foot">
         <button class="ghost-btn" type="button" data-close-modal>Cancel</button>
         <button id="wsOpenBtn" class="primary-btn" type="button">Open folder</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="pullModal" class="modal" hidden>
+    <div class="modal-backdrop" data-close-pull></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pullModalTitle">
+      <div class="modal-head">
+        <h2 id="pullModalTitle">Pull model</h2>
+        <button class="icon-btn" type="button" data-close-pull aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="pullModelInput">Model name</label>
+        <div class="ws-path-row">
+          <input id="pullModelInput" type="text" spellcheck="false" autocomplete="off" placeholder="qwen2.5:7b">
+          <button id="pullSubmitBtn" class="primary-btn pull-submit" type="button">Pull</button>
+        </div>
+        <div class="pull-examples">
+          <span class="field-label">Examples</span>
+          <div class="example-list">
+            <button type="button" class="example-chip" data-model="qwen2.5:7b">qwen2.5:7b</button>
+            <button type="button" class="example-chip" data-model="qwen3.5:9b">qwen3.5:9b</button>
+            <button type="button" class="example-chip" data-model="llama3.2:3b">llama3.2:3b</button>
+            <button type="button" class="example-chip" data-model="deepseek-r1:7b">deepseek-r1:7b</button>
+          </div>
+        </div>
+        <div id="pullProgress" class="pull-progress" hidden>
+          <div class="progress-track"><div id="pullProgressBar" class="progress-bar"></div></div>
+          <div id="pullStatus" class="pull-status"></div>
+        </div>
+        <div id="pullError" class="form-error" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button id="pullCancelBtn" class="ghost-btn" type="button" data-close-pull>Cancel</button>
       </div>
     </div>
   </div>
